@@ -1,0 +1,27 @@
+[package]
+name = "postie"
+version = "0.1.0"
+edition = "2021"
+description = "Clean-room, zero-copy Rust HTTP/1.1, HTTP/2, and TLS CLI with curl flag compatibility and built-in timing waterfall"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gtfostudios/postie"
+readme = "README.md"
+keywords = ["http", "http2", "curl", "cli", "networking"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
