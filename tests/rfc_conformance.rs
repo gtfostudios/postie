@@ -456,7 +456,7 @@ fn cookies_dump_header_stat_json_get_form_upload_retry_and_fail_with_body() {
         // 3. -G query
         let (mut s4, _) = listener.accept().unwrap();
         let req4 = read_http_request(&mut s4);
-        assert!(req4.starts_with("GET /s?q=hi%20there HTTP/1.1\r\n"));
+        assert!(req4.starts_with("GET /s?q=hi+there HTTP/1.1\r\n"));
         s4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             .unwrap();
 
@@ -605,4 +605,344 @@ fn cookies_dump_header_stat_json_get_form_upload_retry_and_fail_with_body() {
     assert!(String::from_utf8(oh.stdout).unwrap().contains("--stat"));
 
     h.join().unwrap();
+}
+
+#[test]
+fn h2_trailers_early_hints_compressed_and_redirect() {
+    // 1. Trailers + 103 Early Hints + gzip compressed response on h2c.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let h1 = thread::spawn(move || {
+        let (mut s, _) = l1.accept().unwrap();
+        let mut p = [0u8; 24];
+        s.read_exact(&mut p).unwrap();
+        let _ = read_h2_frame(&mut s); // SETTINGS
+        let _ = read_h2_frame(&mut s); // HEADERS
+
+        let hints =
+            encode_h2_resp_headers(&[(":status", "103"), ("link", "</style.css>; rel=preload")]);
+        write_h2_frame(&mut s, 0x1, 0x04, 1, &hints);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"h2-trailer-gzip-body").unwrap();
+        let gzb = gz.finish().unwrap();
+
+        let resp = encode_h2_resp_headers(&[(":status", "200"), ("content-encoding", "gzip")]);
+        write_h2_frame(&mut s, 0x1, 0x04, 1, &resp);
+        write_h2_frame(&mut s, 0x0, 0x00, 1, &gzb); // no END_STREAM yet
+        let trailers = encode_h2_resp_headers(&[("grpc-status", "0"), ("x-trailer", "done")]);
+        write_h2_frame(&mut s, 0x1, 0x05, 1, &trailers); // END_HEADERS | END_STREAM
+        let _ = s.flush();
+        let mut drain = [0u8; 64];
+        while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
+    });
+
+    let o1 = postie_cmd()
+        .args([
+            "-sS",
+            "--http2-prior-knowledge",
+            "--compressed",
+            &format!("http://{a1}/trailers"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert_eq!(o1.stdout, b"h2-trailer-gzip-body");
+    h1.join().unwrap();
+
+    // 2. HTTP/2 302 redirect (-L).
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let h2 = thread::spawn(move || {
+        // Hop 1
+        let (mut s1, _) = l2.accept().unwrap();
+        let mut p = [0u8; 24];
+        s1.read_exact(&mut p).unwrap();
+        let _ = read_h2_frame(&mut s1);
+        let _ = read_h2_frame(&mut s1);
+        let redir = encode_h2_resp_headers(&[(":status", "302"), ("location", "/done")]);
+        write_h2_frame(&mut s1, 0x1, 0x05, 1, &redir);
+        drop(s1);
+        // Hop 2
+        let (mut s2, _) = l2.accept().unwrap();
+        s2.read_exact(&mut p).unwrap();
+        let _ = read_h2_frame(&mut s2);
+        let _ = read_h2_frame(&mut s2);
+        let ok = encode_h2_resp_headers(&[(":status", "200")]);
+        write_h2_frame(&mut s2, 0x1, 0x04, 1, &ok);
+        write_h2_frame(&mut s2, 0x0, 0x01, 1, b"h2-redirected");
+        let mut drain = [0u8; 64];
+        while matches!(s2.read(&mut drain), Ok(n) if n > 0) {}
+    });
+
+    let o2 = postie_cmd()
+        .args([
+            "-sS",
+            "-L",
+            "--http2-prior-knowledge",
+            "-w",
+            ":%{num_redirects}",
+            &format!("http://{a2}/start"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    assert_eq!(o2.stdout, b"h2-redirected:1");
+    h2.join().unwrap();
+}
+
+#[test]
+fn h2_large_post_upload_waits_for_window_update() {
+    let payload = vec![b'P'; 80_000];
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    fs::write(tmp.path(), &payload).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let h = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut p = [0u8; 24];
+        s.read_exact(&mut p).unwrap();
+        let _ = read_h2_frame(&mut s); // SETTINGS
+        let mut received = Vec::new();
+        let mut sent_wu = false;
+        loop {
+            let (ft, flags, sid, data) = read_h2_frame(&mut s);
+            if ft == 0x0 && sid == 1 {
+                received.extend_from_slice(&data);
+                if received.len() >= 65_535 && !sent_wu {
+                    assert!(
+                        received.len() <= 65_535,
+                        "client exceeded initial 65535 window"
+                    );
+                    let inc = 65_536u32.to_be_bytes();
+                    write_h2_frame(&mut s, 0x8, 0, 0, &inc);
+                    write_h2_frame(&mut s, 0x8, 0, 1, &inc);
+                    sent_wu = true;
+                }
+                if flags & 0x1 != 0 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(received.len(), 80_000);
+        assert!(received.iter().all(|&b| b == b'P'));
+        let ok = encode_h2_resp_headers(&[(":status", "200")]);
+        write_h2_frame(&mut s, 0x1, 0x04, 1, &ok);
+        write_h2_frame(&mut s, 0x0, 0x01, 1, b"uploaded");
+        let mut drain = [0u8; 64];
+        while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
+    });
+
+    let out = postie_cmd()
+        .args([
+            "-sS",
+            "--http2-prior-knowledge",
+            "--data-binary",
+            &format!("@{}", tmp.path().display()),
+            &format!("http://{addr}/upload"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"uploaded");
+    h.join().unwrap();
+}
+
+#[test]
+fn adversarial_and_edge_cases() {
+    // 1. Redirect loop hitting --max-redirs 3 -> exit 47.
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let h1 = thread::spawn(move || {
+        for _ in 0..4 {
+            if let Ok((mut s, _)) = l1.accept() {
+                let _ = read_http_request(&mut s);
+                let _ = s.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    let o1 = postie_cmd()
+        .args([
+            "-s",
+            "-L",
+            "--max-redirs",
+            "3",
+            &format!("http://{a1}/loop"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o1.status.code(), Some(47));
+    h1.join().unwrap();
+
+    // 2. Oversized HTTP/1.1 header block (> 64 KiB) -> exit 56.
+    let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let h2 = thread::spawn(move || {
+        let (mut s, _) = l2.accept().unwrap();
+        let _ = read_http_request(&mut s);
+        let big_val = "A".repeat(70_000);
+        let resp = format!("HTTP/1.1 200 OK\r\nX-Big: {big_val}\r\n\r\nok");
+        let _ = s.write_all(resp.as_bytes());
+    });
+    let o2 = postie_cmd()
+        .args(["-s", &format!("http://{a2}/bighdr")])
+        .output()
+        .unwrap();
+    assert_eq!(o2.status.code(), Some(56));
+    h2.join().unwrap();
+
+    // 3. Corrupted gzip stream with --compressed -> exit 61.
+    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let h3 = thread::spawn(move || {
+        let (mut s, _) = l3.accept().unwrap();
+        let _ = read_http_request(&mut s);
+        let _ = s.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 5\r\n\r\nbadgz",
+        );
+    });
+    let o3 = postie_cmd()
+        .args(["-s", "--compressed", &format!("http://{a3}/badgz")])
+        .output()
+        .unwrap();
+    assert_eq!(o3.status.code(), Some(61));
+    h3.join().unwrap();
+
+    // 4. Binary non-UTF-8 body, chunked+gzip, -O remote-name, -b jar, --resolve * + -4 + /dev/null.
+    let l4 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a4 = l4.local_addr().unwrap();
+    let p4 = a4.port();
+    let bin_body: &[u8] = &[0x00, 0xff, 0xfe, 0x80, 0x01];
+    let h4 = thread::spawn(move || {
+        // binary
+        let (mut s1, _) = l4.accept().unwrap();
+        let _ = read_http_request(&mut s1);
+        let r1 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            bin_body.len()
+        );
+        s1.write_all(r1.as_bytes()).unwrap();
+        s1.write_all(bin_body).unwrap();
+
+        // chunked + gzip
+        let (mut s2, _) = l4.accept().unwrap();
+        let _ = read_http_request(&mut s2);
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(b"chunked-and-gzipped-ok").unwrap();
+        let gzb = gz.finish().unwrap();
+        let mid = gzb.len() / 2;
+        s2.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n",
+        )
+        .unwrap();
+        s2.write_all(format!("{:x}\r\n", mid).as_bytes()).unwrap();
+        s2.write_all(&gzb[..mid]).unwrap();
+        s2.write_all(b"\r\n").unwrap();
+        s2.write_all(format!("{:x}\r\n", gzb.len() - mid).as_bytes())
+            .unwrap();
+        s2.write_all(&gzb[mid..]).unwrap();
+        s2.write_all(b"\r\n0\r\n\r\n").unwrap();
+
+        // -O remote name
+        let (mut s3, _) = l4.accept().unwrap();
+        let _ = read_http_request(&mut s3);
+        s3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nsaved-ok!")
+            .unwrap();
+
+        // -b Netscape cookie jar matching host
+        let (mut s4, _) = l4.accept().unwrap();
+        let req4 = read_http_request(&mut s4);
+        assert!(req4.contains("Cookie: good=yes"));
+        assert!(!req4.contains("bad=no"));
+        s4.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+
+        // --resolve * wildcard + -4 + -o /dev/null
+        let (mut s5, _) = l4.accept().unwrap();
+        let req5 = read_http_request(&mut s5);
+        assert!(req5.contains("Host: wild.test:"));
+        s5.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnull")
+            .unwrap();
+    });
+
+    let o4a = postie_cmd()
+        .args(["-s", &format!("http://{a4}/bin")])
+        .output()
+        .unwrap();
+    assert_eq!(o4a.status.code(), Some(0));
+    assert_eq!(o4a.stdout, bin_body);
+
+    let o4b = postie_cmd()
+        .args(["-s", "--compressed", &format!("http://{a4}/cgz")])
+        .output()
+        .unwrap();
+    assert_eq!(o4b.status.code(), Some(0));
+    assert_eq!(o4b.stdout, b"chunked-and-gzipped-ok");
+
+    let cwd = tempfile::tempdir().unwrap();
+    let o4c = postie_cmd()
+        .current_dir(cwd.path())
+        .args(["-s", "-O", &format!("http://{a4}/dl/artifact.txt")])
+        .output()
+        .unwrap();
+    assert_eq!(o4c.status.code(), Some(0));
+    assert_eq!(
+        fs::read(cwd.path().join("artifact.txt")).unwrap(),
+        b"saved-ok!"
+    );
+
+    let jar_file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(
+        jar_file.path(),
+        "# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tgood\tyes\nother.test\tFALSE\t/\tFALSE\t0\tbad\tno\n",
+    )
+    .unwrap();
+    let o4d = postie_cmd()
+        .args([
+            "-s",
+            "-b",
+            jar_file.path().to_str().unwrap(),
+            &format!("http://{a4}/jar"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o4d.status.code(), Some(0));
+    assert_eq!(o4d.stdout, b"ok");
+
+    let o4e = postie_cmd()
+        .args([
+            "-s",
+            "-4",
+            "--resolve",
+            &format!("*:{p4}:127.0.0.1"),
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}:%{size_download}",
+            &format!("http://wild.test:{p4}/null"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o4e.status.code(), Some(0));
+    assert_eq!(o4e.stdout, b"200:4");
+
+    h4.join().unwrap();
 }

@@ -601,7 +601,10 @@ fn encode_data_urlencode(raw: &str) -> Result<String, PostieError> {
 fn pct_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+        if b == b' ' {
+            // Match curl's --data-urlencode form encoding (space -> '+').
+            out.push('+');
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
         } else {
             use std::fmt::Write as _;
@@ -782,7 +785,7 @@ mod tests {
         ])
         .unwrap();
         assert!(g.use_get);
-        assert_eq!(g.data.as_deref(), Some(b"q=hello%20world".as_slice()));
+        assert_eq!(g.data.as_deref(), Some(b"q=hello+world".as_slice()));
     }
 
     #[test]

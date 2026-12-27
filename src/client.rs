@@ -1016,7 +1016,12 @@ fn connect_addrs(
             None => TcpStream::connect(addr),
         };
         match res {
-            Ok(stream) => return Ok((stream, addr)),
+            Ok(stream) => {
+                // Disable Nagle so small HTTP/1.x requests and HTTP/2 control frames
+                // do not stall behind Delayed ACK (fixes ~40-50 ms WAN TTFB spikes).
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, addr));
+            }
             Err(e) => {
                 if matches!(
                     e.kind(),

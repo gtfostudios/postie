@@ -130,7 +130,7 @@ where
     };
 
     let (result, stats) = match output_path.as_deref() {
-        Some("/dev/null") => {
+        Some(path) if is_discard_path(path) => {
             let mut sink = OutputSink::<W>::Discard;
             client::execute(&config, &mut sink, &mut stderr)
         }
@@ -177,6 +177,19 @@ where
     match result {
         Ok(_) => 0,
         Err(err) => err.exit_code(),
+    }
+}
+
+fn is_discard_path(path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        path == "/dev/null"
+            || path.eq_ignore_ascii_case("nul")
+            || path.eq_ignore_ascii_case("\\\\.\\nul")
+    }
+    #[cfg(not(windows))]
+    {
+        path == "/dev/null"
     }
 }
 

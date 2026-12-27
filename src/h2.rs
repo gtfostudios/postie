@@ -72,16 +72,11 @@ fn read_frame_header<S: Read>(stream: &mut S) -> Result<FrameHeader, PostieError
     })
 }
 
-fn write_frame<S: Write>(
-    stream: &mut S,
-    frame_type: u8,
-    flags: u8,
-    stream_id: u32,
-    payload: &[u8],
-) -> Result<(), PostieError> {
+fn append_frame(buf: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
     let len = payload.len();
     let sid = stream_id & 0x7fff_ffff;
-    let hdr = [
+    buf.reserve(9 + len);
+    buf.extend_from_slice(&[
         ((len >> 16) & 0xff) as u8,
         ((len >> 8) & 0xff) as u8,
         (len & 0xff) as u8,
@@ -91,12 +86,22 @@ fn write_frame<S: Write>(
         ((sid >> 16) & 0xff) as u8,
         ((sid >> 8) & 0xff) as u8,
         (sid & 0xff) as u8,
-    ];
-    write_all_mapped(stream, &hdr)?;
+    ]);
     if !payload.is_empty() {
-        write_all_mapped(stream, payload)?;
+        buf.extend_from_slice(payload);
     }
-    Ok(())
+}
+
+fn write_frame<S: Write>(
+    stream: &mut S,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> Result<(), PostieError> {
+    let mut out = Vec::with_capacity(9 + payload.len());
+    append_frame(&mut out, frame_type, flags, stream_id, payload);
+    write_all_mapped(stream, &out)
 }
 
 fn read_exact_mapped<S: Read>(stream: &mut S, mut buf: &mut [u8]) -> Result<(), PostieError> {
@@ -180,16 +185,18 @@ where
     let mut unacked_conn_recv = 0u32;
     let mut unacked_stream_recv = 0u32;
 
-    // 1. Send client preface + initial SETTINGS (disable server push, 65535 initial window).
-    write_all_mapped(stream, CLIENT_PREFACE)?;
+    // 1. Coalesce client preface + initial SETTINGS + HEADERS (+ initial DATA) into one write
+    // so TCP/TLS sends a single record instead of 5+ small writes.
+    let mut out_buf = Vec::with_capacity(512);
+    out_buf.extend_from_slice(CLIENT_PREFACE);
     let mut settings_payload = [0u8; 12];
     settings_payload[0..2].copy_from_slice(&SETTINGS_ENABLE_PUSH.to_be_bytes());
     settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
     settings_payload[6..8].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
     settings_payload[8..12].copy_from_slice(&65_535u32.to_be_bytes());
-    write_frame(stream, FRAME_SETTINGS, 0, 0, &settings_payload)?;
+    append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
 
-    // 2. Encode and send request HEADERS (+ CONTINUATION if exceeding frame limit).
+    // 2. Encode request HEADERS (+ CONTINUATION if exceeding frame limit).
     let mut hpack_buf = Vec::with_capacity(256);
     hpack::encode_request_headers(&mut hpack_buf, headers);
     let has_body = body.is_some_and(|b| !b.is_empty());
@@ -198,13 +205,13 @@ where
     if first_chunk == hpack_buf.len() {
         hdr_flags |= FLAG_END_HEADERS;
     }
-    write_frame(
-        stream,
+    append_frame(
+        &mut out_buf,
         FRAME_HEADERS,
         hdr_flags,
         1,
         &hpack_buf[..first_chunk],
-    )?;
+    );
     let mut h_off = first_chunk;
     while h_off < hpack_buf.len() {
         let end = (h_off + peer_max_frame_size).min(hpack_buf.len());
@@ -213,17 +220,17 @@ where
         } else {
             0
         };
-        write_frame(
-            stream,
+        append_frame(
+            &mut out_buf,
             FRAME_CONTINUATION,
             cont_flags,
             1,
             &hpack_buf[h_off..end],
-        )?;
+        );
         h_off = end;
     }
 
-    // 3. Stream request DATA frames if body is present (handling flow-control windows).
+    // 3. Append initial request DATA frames if body fits in flow-control window.
     let mut pending_body = body.unwrap_or(&[]);
     let mut body_offset = 0usize;
     let mut body_done = !has_body;
@@ -236,16 +243,17 @@ where
     let mut body_bytes = 0u64;
 
     if !body_done {
-        send_available_data(
-            stream,
+        append_available_data(
+            &mut out_buf,
             pending_body,
             &mut body_offset,
             &mut body_done,
             peer_max_frame_size,
             &mut conn_send_window,
             &mut stream_send_window,
-        )?;
+        );
     }
+    write_all_mapped(stream, &out_buf)?;
     let _ = stream.flush();
 
     // 4. Receive frames until stream 1 finishes with END_STREAM.
@@ -397,6 +405,16 @@ where
                 header_block.extend_from_slice(slice);
                 header_end_stream = fh.flags & FLAG_END_STREAM != 0;
                 if fh.flags & FLAG_END_HEADERS != 0 {
+                    if final_head.is_some() {
+                        // RFC 9113 §8.1: trailing HEADERS must carry END_STREAM and no :status.
+                        let _ = hpack_dec.decode_block(&header_block)?;
+                        if !header_end_stream {
+                            return Err(PostieError::Http2Error(
+                                "trailing HEADERS missing END_STREAM".into(),
+                            ));
+                        }
+                        break;
+                    }
                     let done = process_header_block(
                         &mut hpack_dec,
                         &header_block,
@@ -417,6 +435,15 @@ where
                 header_block.extend_from_slice(&payload_buf);
                 if fh.flags & FLAG_END_HEADERS != 0 {
                     awaiting_continuation = false;
+                    if final_head.is_some() {
+                        let _ = hpack_dec.decode_block(&header_block)?;
+                        if !header_end_stream {
+                            return Err(PostieError::Http2Error(
+                                "trailing HEADERS missing END_STREAM".into(),
+                            ));
+                        }
+                        break;
+                    }
                     // RFC 9113 §6.10: END_STREAM is only carried on HEADERS, never CONTINUATION.
                     let done = process_header_block(
                         &mut hpack_dec,
@@ -453,11 +480,12 @@ where
                     break;
                 }
 
-                // Ignore write errors on opportunistic WINDOW_UPDATE so a peer that already
-                // sent END_STREAM and closed its read half doesn't turn a finished body into exit 16.
+                // Coalesce stream 0 and stream 1 WINDOW_UPDATEs into one write; ignore write errors
+                // if the peer already sent END_STREAM and closed its read half.
+                let mut wu_buf = Vec::with_capacity(26);
                 if unacked_conn_recv >= WINDOW_UPDATE_THRESHOLD {
-                    let _ = write_frame(
-                        stream,
+                    append_frame(
+                        &mut wu_buf,
                         FRAME_WINDOW_UPDATE,
                         0,
                         0,
@@ -466,8 +494,8 @@ where
                     unacked_conn_recv = 0;
                 }
                 if unacked_stream_recv >= WINDOW_UPDATE_THRESHOLD {
-                    let _ = write_frame(
-                        stream,
+                    append_frame(
+                        &mut wu_buf,
                         FRAME_WINDOW_UPDATE,
                         0,
                         1,
@@ -475,7 +503,10 @@ where
                     );
                     unacked_stream_recv = 0;
                 }
-                let _ = stream.flush();
+                if !wu_buf.is_empty() {
+                    let _ = write_all_mapped(stream, &wu_buf);
+                    let _ = stream.flush();
+                }
             }
             _ => {
                 // Ignore unknown frames / other stream IDs per RFC 9113 §4.1.
@@ -489,15 +520,15 @@ where
     Ok((head, body_bytes))
 }
 
-fn send_available_data<S: Write>(
-    stream: &mut S,
+fn append_available_data(
+    out_buf: &mut Vec<u8>,
     body: &[u8],
     offset: &mut usize,
     done: &mut bool,
     max_frame_size: usize,
     conn_window: &mut i64,
     stream_window: &mut i64,
-) -> Result<(), PostieError> {
+) {
     while *offset < body.len() {
         let avail_win = (*conn_window).min(*stream_window);
         if avail_win <= 0 {
@@ -511,13 +542,37 @@ fn send_available_data<S: Write>(
         } else {
             0
         };
-        write_frame(stream, FRAME_DATA, flags, 1, &body[*offset..end])?;
+        append_frame(out_buf, FRAME_DATA, flags, 1, &body[*offset..end]);
         *offset = end;
         *conn_window -= chunk as i64;
         *stream_window -= chunk as i64;
         if end == body.len() {
             *done = true;
         }
+    }
+}
+
+fn send_available_data<S: Write>(
+    stream: &mut S,
+    body: &[u8],
+    offset: &mut usize,
+    done: &mut bool,
+    max_frame_size: usize,
+    conn_window: &mut i64,
+    stream_window: &mut i64,
+) -> Result<(), PostieError> {
+    let mut out_buf = Vec::new();
+    append_available_data(
+        &mut out_buf,
+        body,
+        offset,
+        done,
+        max_frame_size,
+        conn_window,
+        stream_window,
+    );
+    if !out_buf.is_empty() {
+        write_all_mapped(stream, &out_buf)?;
     }
     Ok(())
 }

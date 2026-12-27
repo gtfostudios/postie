@@ -1,45 +1,38 @@
 # Benchmarks
 
-All numbers below were measured directly on real hardware with `/usr/bin/time -f %M` for peak RSS and Python `time.perf_counter()` for wall-clock latency. No estimates or synthetic simulations are included.
+All numbers below were measured directly on real hardware with `/usr/bin/time -f %M` for peak RSS and Python `time.perf_counter()` (or PowerShell `Measure-Command` on Windows) for wall-clock latency. No estimates or synthetic simulations are included.
 
-## Environment
+## Binary Footprint Across Targets
 
-- CPU: 4-core ARM Cortex-A76 (`aarch64`)
-- OS: Ubuntu 26.04.1 LTS (Resolute Raccoon), kernel `7.0.0-1024-raspi`
-- Compiler: `rustc 1.101.0 (4fe83d837 2026-12-22)` (cross-compiled release with `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`)
-- Baselines:
-  - `curl 8.18.0 (aarch64-unknown-linux-gnu) libcurl/8.18.0 OpenSSL/3.5.5 zlib/1.3.1 brotli/1.2.0 zstd/1.5.7 libidn2/2.3.8 libpsl/0.21.2 libssh2/1.11.1 nghttp2/1.68.0 librtmp/2.3 mit-krb5/1.22.1 OpenLDAP/2.6.13`
-  - `Python 3.14.4` running `httpstat.py`
+Built with `rustc 1.101.0 (4fe83d837 2026-12-22)` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`):
 
-## Binary Footprint and Shared Libraries
+| Target Triple | Bytes | Size | Linking |
+| :--- | ---: | ---: | :--- |
+| `aarch64-unknown-linux-gnu` | 1,774,504 | 1.69 MiB | 4 dynamic libs (`libc`, `libgcc_s`, `ld-linux`, `vdso`) |
+| `x86_64-pc-windows-gnu` (`postie.exe`) | 1,937,920 | 1.85 MiB | Windows system DLLs only (no MinGW runtime DLLs) |
+| `x86_64-unknown-linux-gnu` | 2,053,112 | 1.96 MiB | Standard glibc dynamic libs |
+| `x86_64-unknown-linux-musl` | 2,167,696 | 2.07 MiB | Statically linked (0 external `.so` deps) |
+| System `/usr/bin/curl` (`aarch64`) | 330,288 | 322.5 KiB | 33 shared libs (OpenSSL, nghttp2, brotli, zstd, SSH2, LDAP, RTMP, Kerberos) |
 
-| Binary | Size (bytes) | Size | Shared libs (`ldd`) | Notes |
-| :--- | ---: | ---: | ---: | :--- |
-| `/usr/local/bin/postie` | 1,774,504 | 1.69 MiB | 4 | Includes `rustls`, `ring`, `webpki-roots`, `zlib-rs`, HTTP/2, `--stat` |
-| `/usr/bin/curl` | 330,288 | 322.5 KiB | 33 | Loads OpenSSL, nghttp2, brotli, zstd, libssh2, LDAP, RTMP, Kerberos |
+## Multi-Architecture Fleet Matrix
 
-`postie` shared library list:
+Local loopback benchmarks return an 18-byte `200 OK` body (1 warmup + 7 runs median on Linux). Local HTTPS uses an ephemeral EC P-256 CA and a `CA:FALSE` leaf certificate.
 
-```text
-linux-vdso.so.1
-libc.so.6
-/lib/ld-linux-aarch64.so.1
-libgcc_s.so.1
-```
+| Hardware / OS | Target | HTTP GET (`postie` vs `curl`) | HTTPS GET (`postie` vs `curl`) | Parity / Tests |
+| :--- | :--- | :--- | :--- | :--- |
+| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` | 3.78 ms, 2.57 MiB vs 15.76 ms, 12.10 MiB | 7.66 ms, 3.06 MiB vs 15.79 ms, 14.23 MiB | 49/49 Rust, 9/9 `verify_curl.py`, 25/25 `diff_vs_curl.py` |
+| Intel Celeron J4105 1.50 GHz, SSE4.2/AES/SHA-NI, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-musl` | 1.74 ms, 1.02 MiB vs 11.54 ms, 10.36 MiB | 5.85 ms, 2.02 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` (`musl` and `gnu`), zero `SIGILL` |
+| Intel Celeron J4105 1.50 GHz, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-gnu` | 2.85 ms, 2.79 MiB vs 11.54 ms, 10.36 MiB | 6.92 ms, 3.84 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` |
+| Intel Core i7-6700HQ (Ubuntu 26.04.1) | `x86_64-musl` | 0.98 ms, 0.91 MiB vs 7.49 ms, 12.74 MiB | 3.17 ms, 1.96 MiB vs 11.57 ms, 14.85 MiB | 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-musl` | 0.38 ms, 0.79 MiB vs 2.56 ms, 10.83 MiB | 2.41 ms, 1.82 MiB vs 4.16 ms, 12.68 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` | 0.64 ms, 2.40 MiB vs 2.56 ms, 10.83 MiB | 2.60 ms, 3.33 MiB vs 4.16 ms, 12.68 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Windows 11 build 26300) | `x86_64-windows-gnu` | `postie -V` avg 11.15 ms vs `curl.exe` 11.01 ms | WAN `example.com`: 58.71 ms vs `curl.exe` 64.98 ms | 28/28 unit tests, `--http2` 200 OK (41.4 ms `--stat`) |
 
-## Phase 0 Baseline (Before Build)
+Note on Windows 11: the built-in `curl.exe` reports `option --http2: the installed libcurl version does not support this`, while `postie.exe` negotiates HTTP/2 over ALPN directly with zero extra DLLs.
 
-Recorded on the same host against a local Python `ThreadingHTTPServer` returning an 18-byte `200 OK` body (`runs=5`, median reported):
+## ARM64 Detailed Results (Phase 0 vs `postie 0.1.0`)
 
-| Command | Min (ms) | Median (ms) | Max (ms) | Peak RSS (KiB) | Peak RSS (MiB) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `curl -s http://127.0.0.1:<port>/hello` | 16.10 | 16.20 | 16.21 | 12,208 | 11.92 |
-| `curl --version` | 32.19 | 32.20 | 32.34 | 12,716 | 12.42 |
-| `python3 httpstat.py http://127.0.0.1:<port>/hello` | 216.05 | 270.01 | 368.22 | 18,680 | 18.24 |
-
-## Head-to-Head Results (`postie 0.1.0` vs `curl 8.18.0` and `httpstat.py`)
-
-Measured with 1 warmup run followed by 7 timed runs (5 timed runs for `httpstat.py`). Local TLS used an ephemeral EC P-256 CA and a leaf certificate (`basicConstraints=CA:FALSE`, SAN `DNS:localhost,IP:127.0.0.1`).
+Environment: 4-core ARM Cortex-A76 (`aarch64`), Ubuntu 26.04.1 LTS, kernel `7.0.0-1024-raspi`, `curl 8.18.0`, `Python 3.14.4`.
 
 | Workload | Min (ms) | Median (ms) | Max (ms) | Peak RSS (KiB) | Peak RSS (MiB) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -54,29 +47,31 @@ Measured with 1 warmup run followed by 7 timed runs (5 timed runs for `httpstat.
 | `postie -s --stat http://127.0.0.1:<port>/hello` | 3.65 | 3.67 | 3.87 | 3,020 | 2.95 |
 | `python3 httpstat.py http://127.0.0.1:<port>/hello` | 114.20 | 114.33 | 114.37 | 17,320 | 16.91 |
 
-## External Black-Box Parity Verifiers
+## WAN HTTP/2 Before vs After `TCP_NODELAY` and Frame Coalescing (ARM64)
 
-- `verify_curl.py` (9 HTTP/1.1 checks: GET, `-i`, `-I`, POST+`-H`+`-d`, `-L`, `-f` exit 22, `-u`, chunked decode, `-o`+`-w`): **9/9 passed**. Median `3.73 ms` / `2.38 MiB` RSS vs `curl` `15.87 ms` / `12.04 MiB` RSS.
-- `verify_httpstat.py` (4 checks via `postie --stat` wrapper: status, timing breakdown, `-H`, `-X POST`): **4/4 passed**. Median `3.59 ms` / `2.38 MiB` RSS vs `httpstat.py` `114.29 ms` / `16.91 MiB` RSS.
+Enabling `TCP_NODELAY` and coalescing the HTTP/2 preface, `SETTINGS`, and `HEADERS` into a single write removed the Nagle + Delayed ACK stall on remote endpoints:
+
+| Endpoint | Before (Server Processing / Total) | After (Server Processing / Total) | `curl --http2` (Total) |
+| :--- | ---: | ---: | ---: |
+| `https://example.com/` | 23.9 ms / 66.0 ms | 13.6 ms / 54.5 ms | 39.5 ms |
+| `https://httpbin.org/headers` | 62.9 ms / 105.3 ms | 12.2 ms / 62.6 ms | 50.1 ms |
 
 ## Honest Trade-Offs
 
-- On disk, `postie` (1.69 MiB) is 5.2x larger than `/usr/bin/curl` (322.5 KiB) because crypto, TLS, root certificates, and compression are statically compiled in rather than pulled from system `.so` files.
-- Single-connection HTTPS throughput is bound by `rustls` + `ring` handshake cost (~2.9 ms for EC P-256 on Cortex-A76), and `postie` has no HTTP/3 (QUIC) or persistent connection pool across separate CLI invocations.
-- Multi-threaded bulk downloads are out of scope; `postie` is built as a single-request synchronous CLI.
+- On disk, `postie` (1.69 to 2.07 MiB depending on target) is larger than `/usr/bin/curl` (322.5 KiB) because crypto, TLS, Mozilla roots, compression, and HTTP/2 are compiled in instead of loaded from 33 shared libraries.
+- Remote HTTPS cold requests remain slightly slower than `curl` (~12 to 15 ms gap on ARM64) due to `rustls` + `ring` vs OpenSSL 3.5 assembly tuning and TLS record buffering on a single connection.
+- Multi-threaded bulk downloads and cross-invocation connection pools are intentionally out of scope.
 
 ## Reproducing
 
 ```bash
-# Verify size and shared libraries
-ls -lh target/release/postie
-ldd target/release/postie
+# Offline differential suite against system curl
+python3 tests/diff_vs_curl.py target/release/postie
 
-# Compare cold startup
+# Check static musl linking
+ldd target/x86_64-unknown-linux-musl/release/postie
+
+# Compare local cold startup and memory
 /usr/bin/time -f '%es %MKB' postie -V
 /usr/bin/time -f '%es %MKB' curl --version
-
-# Compare local HTTP/1.1 GET (replace <port> with a local server)
-/usr/bin/time -f '%es %MKB' postie -s http://127.0.0.1:<port>/hello
-/usr/bin/time -f '%es %MKB' curl -s http://127.0.0.1:<port>/hello
 ```

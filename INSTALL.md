@@ -1,6 +1,6 @@
 # Install
 
-## Build from Source
+## Build from Source (Linux)
 
 Requirements: Rust stable toolchain (`1.88+` recommended for `as_chunks`; built and verified on `rustc 1.101.0`). No system OpenSSL, libcurl, zlib, or nghttp2 development headers are required.
 
@@ -18,6 +18,18 @@ postie -V
 # postie 0.1.0 (HTTP/1.1, HTTP/2, rustls/ring, zlib-rs)
 ```
 
+## Static Linux Binary (`x86_64-unknown-linux-musl`)
+
+Produces a single 2.07 MiB executable with zero shared library dependencies, suitable for copying across different Linux distributions or older CPUs without AVX/AVX2:
+
+```bash
+sudo apt-get install -y musl-tools
+rustup target add x86_64-unknown-linux-musl
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+  cargo build --release --target x86_64-unknown-linux-musl
+```
+
 ## Cross-Compiling for ARM64 (`aarch64-unknown-linux-gnu`)
 
 From an `x86_64` Linux machine with `gcc-aarch64-linux-gnu` installed:
@@ -27,6 +39,24 @@ rustup target add aarch64-unknown-linux-gnu
 CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
 CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
   cargo build --release --target aarch64-unknown-linux-gnu
+```
+
+## Windows Builds
+
+Native builds on Windows (used by CI on `windows-latest`) keep full ASLR via MSVC:
+
+```powershell
+cargo build --release
+```
+
+When cross-compiling `x86_64-pc-windows-gnu` from Ubuntu Linux with `mingw-w64` GCC 13, Ubuntu's `x86_64-w64-mingw32-ld` emits `DYNAMIC_BASE` without valid Rust relocations, causing `0xC0000005` on Windows 11. Pass `--disable-dynamicbase` via `RUSTFLAGS` only for that cross-compile target (do not commit it into `.cargo/config.toml` so native MSVC builds keep ASLR):
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+RUSTFLAGS="-C link-arg=-Wl,--disable-dynamicbase" \
+CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc \
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+  cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 ## Private CA Bundles

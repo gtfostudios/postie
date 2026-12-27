@@ -23,12 +23,12 @@
 | `-d`, `--data`, `--data-ascii` | Supported | Supports `@file` and `@-` (strips CR/LF on file reads), joins repeats with `&` |
 | `--data-raw <data>` | Supported | Does not expand `@file` |
 | `--data-binary <data>` | Supported | Preserves newlines in `@file` and `@-` |
-| `--data-urlencode <data>` | Supported | Supports `val`, `name=val`, `@file`, `name@file` |
+| `--data-urlencode <data>` | Supported | Supports `val`, `name=val`, `@file`, `name@file` (encodes space as `+`, matching curl) |
 | `--json <data>` | Supported | Sets `Content-Type: application/json`, `Accept: application/json`, and `POST` |
 | `-G`, `--get` | Supported | Appends `-d` data onto the URL query string and uses `GET` |
 | `-F`, `--form <spec>` | Supported | `name=val` and `name=@file[;type=...;filename=...]` multipart encoding |
 | `-T`, `--upload-file <f>` | Supported | `PUT` streaming in 16 KiB chunks on HTTP/1.x (`-` reads stdin) |
-| `-o`, `--output <file>` | Supported | Lazy open so `-f` never clobbers target; `/dev/null` uses zero-syscall sink |
+| `-o`, `--output <file>` | Supported | Lazy open so `-f` never clobbers target; `/dev/null` (plus `NUL` / `\\.\nul` on Windows) discards without opening a file |
 | `-O`, `--remote-name` | Supported | Uses URL path basename |
 | `-D`, `--dump-header <f>` | Supported | Writes response headers to file or `-` (stdout) |
 | `-w`, `--write-out <fmt>` | Supported | Supports `@file`, `%{stderr}`, `%{stdout}`, escapes, and core vars below |
@@ -38,7 +38,7 @@
 | `--compressed` | Supported | Sends `Accept-Encoding: gzip, deflate` and streams decode (`zlib-rs`) |
 | `--resolve <h:p:addr>` | Supported | Repeatable; supports `+` prefix, `*` wildcard host, IPv6 `[::1]`, comma lists |
 | `--http1.0`, `--http1.1` | Supported | Forces HTTP/1.0 or HTTP/1.1 (restricts TLS ALPN to `http/1.1`) |
-| `--http2` | Supported | Offers ALPN `h2,http/1.1` on HTTPS |
+| `--http2` | Supported | Offers ALPN `h2,http/1.1` on HTTPS; supports trailers (`HEADERS` after `DATA`) and 1xx skips |
 | `--http2-prior-knowledge` | Supported | Speaks cleartext HTTP/2 (`h2c`) directly |
 | `-k`, `--insecure` | Supported | Disables TLS certificate verification |
 | `--cacert <file>` | Supported | Loads PEM CA bundle; also honors `CURL_CA_BUNDLE` and `SSL_CERT_FILE` |
