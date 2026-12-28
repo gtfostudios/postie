@@ -139,21 +139,32 @@ pub fn format_write_out_streams(
                     i += 2;
                 }
             } else {
+                let ch = fmt[i + 1..].chars().next().unwrap_or('\0');
                 dst.push('%');
-                dst.push(bytes[i + 1] as char);
-                i += 2;
+                dst.push(ch);
+                i += 1 + ch.len_utf8();
             }
         } else if bytes[i] == b'\\' && i + 1 < bytes.len() {
             match bytes[i + 1] {
-                b'n' => dst.push('\n'),
-                b'r' => dst.push('\r'),
-                b't' => dst.push('\t'),
-                other => {
+                b'n' => {
+                    dst.push('\n');
+                    i += 2;
+                }
+                b'r' => {
+                    dst.push('\r');
+                    i += 2;
+                }
+                b't' => {
+                    dst.push('\t');
+                    i += 2;
+                }
+                _ => {
+                    let ch = fmt[i + 1..].chars().next().unwrap_or('\0');
                     dst.push('\\');
-                    dst.push(other as char);
+                    dst.push(ch);
+                    i += 1 + ch.len_utf8();
                 }
             }
-            i += 2;
         } else {
             let ch = fmt[i..].chars().next().unwrap_or('\0');
             dst.push(ch);

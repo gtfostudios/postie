@@ -2,6 +2,7 @@
 name = "postie"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Clean-room, zero-copy Rust HTTP/1.1, HTTP/2, and TLS CLI with curl flag compatibility and built-in timing waterfall"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gtfostudios/postie"

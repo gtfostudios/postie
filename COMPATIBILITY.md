@@ -44,7 +44,7 @@
 | `--cacert <file>` | Supported | Loads PEM CA bundle; also honors `CURL_CA_BUNDLE` and `SSL_CERT_FILE` |
 | `-4`, `--ipv4`, `-6`, `--ipv6` | Supported | Filters resolved addresses by IP family |
 | `--connect-timeout <s>` | Supported | Fractional seconds allowed |
-| `-m`, `--max-time <s>` | Supported | End-to-end deadline covering DNS, TCP, TLS, send, and receive |
+| `-m`, `--max-time <s>` | Supported | Deadline covering TCP, TLS, HTTP/1.x, and HTTP/2 send/receive (OS DNS is synchronous) |
 | `--retry <n>` | Supported | Retries connect/timeout/empty/recv errors and HTTP `408,429,500,502,503,504` |
 | `--retry-delay <s>` | Supported | Fixed delay (defaults to exponential backoff capped at 16s) |
 | `--stat` | `postie` extra | Prints `httpstat`-style timing waterfall on stderr (`NO_COLOR` respected) |

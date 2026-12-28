@@ -196,10 +196,15 @@ fn is_discard_path(path: &str) -> bool {
 fn derive_remote_name(raw_url: &str) -> Result<String, PostieError> {
     let url = Url::parse(raw_url)?;
     let path = url.path();
-    let name = path.rsplit('/').next().unwrap_or("");
-    if name.is_empty() {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("");
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(':')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err(PostieError::Cli(
-            "Remote file name has no length".to_string(),
+            "Remote file name is empty or unsafe".to_string(),
         ));
     }
     Ok(name.to_string())

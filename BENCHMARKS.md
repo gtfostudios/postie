@@ -20,7 +20,7 @@ Local loopback benchmarks return an 18-byte `200 OK` body (1 warmup + 7 runs med
 
 | Hardware / OS | Target | HTTP GET (`postie` vs `curl`) | HTTPS GET (`postie` vs `curl`) | Parity / Tests |
 | :--- | :--- | :--- | :--- | :--- |
-| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` | 3.78 ms, 2.57 MiB vs 15.76 ms, 12.10 MiB | 7.66 ms, 3.06 MiB vs 15.79 ms, 14.23 MiB | 49/49 Rust, 9/9 `verify_curl.py`, 25/25 `diff_vs_curl.py` |
+| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` | 3.78 ms, 2.57 MiB vs 15.76 ms, 12.10 MiB | 7.66 ms, 3.06 MiB vs 15.79 ms, 14.23 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
 | Intel Celeron J4105 1.50 GHz, SSE4.2/AES/SHA-NI, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-musl` | 1.74 ms, 1.02 MiB vs 11.54 ms, 10.36 MiB | 5.85 ms, 2.02 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` (`musl` and `gnu`), zero `SIGILL` |
 | Intel Celeron J4105 1.50 GHz, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-gnu` | 2.85 ms, 2.79 MiB vs 11.54 ms, 10.36 MiB | 6.92 ms, 3.84 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` |
 | Intel Core i7-6700HQ (Ubuntu 26.04.1) | `x86_64-musl` | 0.98 ms, 0.91 MiB vs 7.49 ms, 12.74 MiB | 3.17 ms, 1.96 MiB vs 11.57 ms, 14.85 MiB | 25/25 `diff_vs_curl.py` |

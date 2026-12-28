@@ -39,37 +39,68 @@ impl<'a> ResponseHead<'a> {
             .map(|h| h.value)
     }
 
-    /// Parses the `Content-Length` header if present.
+    /// Parses and validates all `Content-Length` headers (rejecting conflicting duplicates and signs).
     ///
     /// # Errors
-    /// Returns [`PostieError::RecvError`] if `Content-Length` is not a valid integer.
+    /// Returns [`PostieError::RecvError`] if any `Content-Length` is invalid or conflicts.
     pub fn content_length(&self) -> Result<Option<u64>, PostieError> {
-        match self.header("Content-Length") {
-            Some(v) => v
-                .trim()
+        let mut seen: Option<u64> = None;
+        for v in self.headers_named("Content-Length") {
+            let t = v.trim();
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(PostieError::RecvError(format!(
+                    "invalid Content-Length: {v}"
+                )));
+            }
+            let n = t
                 .parse::<u64>()
-                .map(Some)
-                .map_err(|_| PostieError::RecvError(format!("invalid Content-Length: {v}"))),
-            None => Ok(None),
+                .map_err(|_| PostieError::RecvError(format!("invalid Content-Length: {v}")))?;
+            if let Some(prev) = seen {
+                if prev != n {
+                    return Err(PostieError::RecvError(
+                        "conflicting duplicate Content-Length headers".into(),
+                    ));
+                }
+            } else {
+                seen = Some(n);
+            }
         }
+        Ok(seen)
     }
 
-    /// Returns true if any `Transfer-Encoding` header contains the `chunked` token.
+    /// Returns true if any `Transfer-Encoding` header is present.
     #[must_use]
-    pub fn is_chunked(&self) -> bool {
+    pub fn has_transfer_encoding(&self) -> bool {
         self.headers
             .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("Transfer-Encoding"))
+    }
+
+    /// Returns true if the final `Transfer-Encoding` token is `chunked` (RFC 9112 §6.3).
+    #[must_use]
+    pub fn is_chunked(&self) -> bool {
+        let mut last_tok: Option<&str> = None;
+        for h in self
+            .headers
+            .iter()
             .filter(|h| h.name.eq_ignore_ascii_case("Transfer-Encoding"))
-            .any(|h| {
-                h.value
-                    .split(',')
-                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
-            })
+        {
+            for tok in h.value.split(',') {
+                let t = tok.trim();
+                if !t.is_empty() {
+                    last_tok = Some(t);
+                }
+            }
+        }
+        last_tok.is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
     }
 
     /// Returns true if the server requested connection closure (or HTTP/1.0 without keep-alive).
     #[must_use]
     pub fn should_close(&self) -> bool {
+        if self.has_transfer_encoding() && self.header("Content-Length").is_some() {
+            return true;
+        }
         if let Some(conn) = self.header("Connection") {
             let lower = conn.to_ascii_lowercase();
             if lower.split(',').any(|t| t.trim() == "close") {
@@ -109,13 +140,18 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
         .ok_or_else(|| PostieError::RecvError("empty HTTP status line".into()))?;
     let version = version_tok
         .strip_prefix("HTTP/")
-        .filter(|v| v.starts_with("1."))
+        .filter(|&v| v == "1.0" || v == "1.1")
         .ok_or_else(|| {
             PostieError::RecvError(format!("unsupported HTTP version: {version_tok}"))
         })?;
     let code_str = parts
         .next()
         .ok_or_else(|| PostieError::RecvError("missing HTTP status code".into()))?;
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PostieError::RecvError(format!(
+            "invalid HTTP status code: {code_str}"
+        )));
+    }
     let status_code: u16 = code_str
         .parse()
         .map_err(|_| PostieError::RecvError(format!("invalid HTTP status code: {code_str}")))?;
@@ -131,8 +167,14 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
+            // RFC 9112 §5.1 forbids whitespace before ':' in field names
+            if name.is_empty() || name.bytes().any(|b| b == b' ' || b == b'\t') {
+                return Err(PostieError::RecvError(
+                    "invalid whitespace in HTTP header name".into(),
+                ));
+            }
             headers.push(Header {
-                name: name.trim_matches(|c| c == ' ' || c == '\t'),
+                name,
                 value: value.trim_matches(|c| c == ' ' || c == '\t'),
             });
         }
@@ -158,6 +200,7 @@ pub struct RequestExtras<'a> {
     pub accept_encoding: Option<&'a str>,
     pub cookie_header: Option<&'a str>,
     pub range_header: Option<&'a str>,
+    pub strip_body_headers: bool,
     pub content_length_override: Option<u64>,
 }
 
@@ -203,13 +246,14 @@ pub fn build_request_ex(
     buf.clear();
     let mut head = String::with_capacity(256);
 
-    // 1. Request line.
+    // 1. Request line (reject CRLF/NUL injection).
     let proto = if extras.http10 {
         "HTTP/1.0"
     } else {
         "HTTP/1.1"
     };
-    let _ = write!(head, "{method} {} {proto}\r\n", url.path_and_query);
+    let clean_method = strip_crlf_nul(method);
+    let _ = write!(head, "{clean_method} {} {proto}\r\n", url.path_and_query);
 
     // 2. Index custom header overrides/suppressions (case-insensitive).
     let mut has_host = false;
@@ -262,7 +306,7 @@ pub fn build_request_ex(
             .user_agent
             .unwrap_or(concat!("postie/", env!("CARGO_PKG_VERSION")));
         if !ua.is_empty() {
-            let _ = write!(head, "User-Agent: {ua}\r\n");
+            let _ = write!(head, "User-Agent: {}\r\n", strip_crlf_nul(ua));
         }
     }
     if !has_accept {
@@ -275,7 +319,7 @@ pub fn build_request_ex(
     }
     if !has_referer {
         if let Some(r) = extras.referer {
-            let _ = write!(head, "Referer: {r}\r\n");
+            let _ = write!(head, "Referer: {}\r\n", strip_crlf_nul(r));
         }
     }
     if !has_ae {
@@ -285,12 +329,13 @@ pub fn build_request_ex(
     }
     if !has_range {
         if let Some(rng) = extras.range_header {
-            let _ = write!(head, "Range: bytes={rng}\r\n");
+            let _ = write!(head, "Range: bytes={}\r\n", strip_crlf_nul(rng));
         }
     }
-    if allow_auth && !has_cookie {
+    // CookieJar cookies are already scoped by domain/path/Secure per RFC 6265.
+    if !has_cookie {
         if let Some(cookie) = extras.cookie_header {
-            let _ = write!(head, "Cookie: {cookie}\r\n");
+            let _ = write!(head, "Cookie: {}\r\n", strip_crlf_nul(cookie));
         }
     }
     if allow_auth && !has_auth {
@@ -320,10 +365,20 @@ pub fn build_request_ex(
         let _ = write!(head, "Connection: {conn}\r\n");
     }
 
-    // 4. Emit custom headers, stripping sensitive headers on cross-origin redirects.
+    // 4. Emit custom headers, stripping sensitive headers on cross-origin redirects and CRLF.
     for raw in custom_headers {
+        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            continue;
+        }
         if let Some((name, val)) = raw.split_once(':') {
             let name_trim = name.trim();
+            if extras.strip_body_headers
+                && (name_trim.eq_ignore_ascii_case("content-length")
+                    || name_trim.eq_ignore_ascii_case("content-type")
+                    || name_trim.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                continue;
+            }
             if !allow_auth
                 && (name_trim.eq_ignore_ascii_case("authorization")
                     || name_trim.eq_ignore_ascii_case("cookie"))
@@ -347,6 +402,17 @@ pub fn build_request_ex(
     if let Some(payload) = body {
         buf.extend_from_slice(payload);
     }
+}
+
+fn strip_crlf_nul(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

@@ -686,6 +686,7 @@ fn parse_resolve(raw: &str) -> Result<ResolveEntry, PostieError> {
 }
 
 fn parse_timeout(flag: &str, raw: &str) -> Result<Duration, PostieError> {
+    const MAX_TIMEOUT_SECS: f64 = 86_400.0 * 365.0;
     let secs: f64 = raw
         .parse()
         .map_err(|_| PostieError::Cli(format!("option --{flag}: expected non-negative number")))?;
@@ -694,7 +695,9 @@ fn parse_timeout(flag: &str, raw: &str) -> Result<Duration, PostieError> {
             "option --{flag}: expected non-negative finite number"
         )));
     }
-    Ok(Duration::from_secs_f64(secs))
+    let clamped = secs.min(MAX_TIMEOUT_SECS);
+    Duration::try_from_secs_f64(clamped)
+        .map_err(|_| PostieError::Cli(format!("option --{flag}: timeout out of range")))
 }
 
 #[cfg(test)]

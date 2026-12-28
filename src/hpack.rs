@@ -348,18 +348,22 @@ impl Decoder {
     /// # Errors
     /// Returns [`PostieError::Http2Error`] on malformed representations or invalid table updates.
     pub fn decode_block(&mut self, block: &[u8]) -> Result<HeaderList, PostieError> {
+        const MAX_DECODED_HEADER_BYTES: usize = 64 * 1024;
         let mut pos = 0usize;
+        let mut decoded_bytes = 0usize;
         let mut headers = Vec::new();
         let mut saw_non_size_update = false;
 
         while pos < block.len() {
             let b = block[pos];
-            if b & 0x80 != 0 {
+            let pair = if b & 0x80 != 0 {
                 // Indexed Header Field (§6.1)
                 saw_non_size_update = true;
                 let (idx, n) = decode_int(&block[pos..], 7)?;
                 pos += n;
-                headers.push(self.lookup(idx as usize)?);
+                let idx = usize::try_from(idx)
+                    .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                Some(self.lookup(idx)?)
             } else if b & 0x40 != 0 {
                 // Literal Header Field with Incremental Indexing (§6.2.1)
                 saw_non_size_update = true;
@@ -370,12 +374,14 @@ impl Decoder {
                     pos += sn;
                     s
                 } else {
-                    self.lookup(idx as usize)?.0
+                    let idx = usize::try_from(idx)
+                        .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                    self.lookup(idx)?.0
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
                 pos += vn;
                 self.insert(name.clone(), val.clone());
-                headers.push((name, val));
+                Some((name, val))
             } else if b & 0x20 != 0 {
                 // Dynamic Table Size Update (§6.3)
                 if saw_non_size_update {
@@ -394,6 +400,7 @@ impl Decoder {
                 }
                 self.max_size = sz;
                 self.evict();
+                None
             } else {
                 // Literal Header Field without Indexing (§6.2.2) or Never Indexed (§6.2.3)
                 saw_non_size_update = true;
@@ -404,11 +411,25 @@ impl Decoder {
                     pos += sn;
                     s
                 } else {
-                    self.lookup(idx as usize)?.0
+                    let idx = usize::try_from(idx)
+                        .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                    self.lookup(idx)?.0
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
                 pos += vn;
-                headers.push((name, val));
+                Some((name, val))
+            };
+            if let Some((k, v)) = pair {
+                decoded_bytes = decoded_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.len())
+                    .saturating_add(32);
+                if decoded_bytes > MAX_DECODED_HEADER_BYTES {
+                    return Err(PostieError::Http2Error(
+                        "decoded HPACK header list exceeds 64 KiB cap".into(),
+                    ));
+                }
+                headers.push((k, v));
             }
         }
 

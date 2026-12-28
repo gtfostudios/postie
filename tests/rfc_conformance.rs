@@ -584,7 +584,7 @@ fn cookies_dump_header_stat_json_get_form_upload_retry_and_fail_with_body() {
         .unwrap();
     assert_eq!(o6.status.code(), Some(0));
     assert_eq!(retry_hits.load(Ordering::SeqCst), 2);
-    assert!(o6.stdout.ends_with(b"retried"));
+    assert_eq!(o6.stdout, b"retried");
 
     // 7. --fail-with-body
     let o7 = postie_cmd()
@@ -945,4 +945,59 @@ fn adversarial_and_edge_cases() {
     assert_eq!(o4e.stdout, b"200:4");
 
     h4.join().unwrap();
+}
+
+#[test]
+fn regression_audit_p0_p1_fixes() {
+    use postie::cookies::CookieJar;
+    use postie::http::parse_response_head;
+    use postie::url::Url;
+    use postie::writeout::{format_write_out, TransferStats};
+
+    // 1. UTF-8 write-out fallback must not panic
+    let s = format_write_out("%é\\é", &TransferStats::default(), &mut None);
+    assert_eq!(s, "%é\\é");
+
+    // 2. Relative Location containing '://' in query string resolves cleanly
+    let base = Url::parse("https://auth.example.com/start").unwrap();
+    let redir = base
+        .resolve_location("/login?next=https://app.example.com/")
+        .unwrap();
+    assert_eq!(
+        redir.as_effective_string(),
+        "https://auth.example.com/login?next=https://app.example.com/"
+    );
+    assert!(base.resolve_location("/bad\r\nX-Injected: 1").is_err());
+
+    // 3. Conflicting duplicate Content-Length and signed CL rejected; final TE token checked
+    let dup_cl =
+        parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\n")
+            .unwrap();
+    assert!(dup_cl.content_length().is_err());
+    let te_not_last =
+        parse_response_head(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n")
+            .unwrap();
+    assert!(!te_not_last.is_chunked());
+    let bad_hdr = parse_response_head(b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n");
+    assert!(bad_hdr.is_err());
+
+    // 4. Unmatched Set-Cookie Domain discarded; CRLF cookie rejected; Max-Age wins over Expires
+    let mut jar = CookieJar::new();
+    jar.store_set_cookie("a=1; Domain=evil.com", &base);
+    jar.store_set_cookie("b=2; Domain=.com", &base);
+    jar.store_set_cookie("c=3\r\nEvil: 1", &base);
+    assert!(jar.cookie_header(&base).is_none());
+    jar.store_set_cookie(
+        "d=4; Expires=Wed, 01 Jan 1990 00:00:00 GMT; Max-Age=3600",
+        &base,
+    );
+    assert_eq!(jar.cookie_header(&base).as_deref(), Some("d=4"));
+
+    // 5. Huge --max-time must not panic
+    let o_huge = postie_cmd().args(["-m", "1e20", "-V"]).output().unwrap();
+    assert_eq!(o_huge.status.code(), Some(0));
+
+    // 6. Malformed multi-colon host and signed port rejected
+    assert!(Url::parse("http://example.com:+80/").is_err());
+    assert!(Url::parse("http://a:b:80/").is_err());
 }

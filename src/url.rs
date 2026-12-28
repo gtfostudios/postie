@@ -12,6 +12,26 @@ pub struct Url {
     pub path_and_query: String,
 }
 
+fn find_scheme_delim(raw: &str) -> Option<usize> {
+    let idx = raw.find("://")?;
+    let before = &raw[..idx];
+    if before.is_empty() || before.contains(['/', '?', '#']) {
+        return None;
+    }
+    let bytes = before.as_bytes();
+    if !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    if bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 impl Url {
     /// Parses an HTTP or HTTPS URL, defaulting to `http://` when no scheme is supplied.
     ///
@@ -26,7 +46,7 @@ impl Url {
         }
 
         // 1. Extract or default scheme (http or https only).
-        let (scheme, rest) = match raw.find("://") {
+        let (scheme, rest) = match find_scheme_delim(raw) {
             Some(idx) => {
                 let s = raw[..idx].to_ascii_lowercase();
                 if s != "http" && s != "https" {
@@ -38,10 +58,12 @@ impl Url {
                 if let Some(colon) = raw.find(':') {
                     let prefix = &raw[..colon];
                     if !prefix.is_empty()
+                        && !prefix.contains(['/', '?', '#'])
                         && prefix.bytes().all(|b| b.is_ascii_alphabetic())
                         && !prefix.eq_ignore_ascii_case("http")
                         && !prefix.eq_ignore_ascii_case("https")
-                        && !raw[colon + 1..].bytes().take(1).all(|b| b.is_ascii_digit())
+                        && (colon + 1 == raw.len()
+                            || !raw[colon + 1..].bytes().take(1).all(|b| b.is_ascii_digit()))
                     {
                         return Err(PostieError::UnsupportedProtocol(
                             prefix.to_ascii_lowercase(),
@@ -133,7 +155,7 @@ impl Url {
 
     /// Appends raw query parameters (`-G` / `--get`) using `?` or `&` as appropriate.
     pub fn append_query(&mut self, query: &str) {
-        if query.is_empty() {
+        if query.is_empty() || query.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return;
         }
         if let Some(qpos) = self.path_and_query.find('?') {
@@ -164,11 +186,13 @@ impl Url {
     /// if the resolved target is invalid or not HTTP(S).
     pub fn resolve_location(&self, location: &str) -> Result<Self, PostieError> {
         let loc = location.trim();
-        if loc.is_empty() {
-            return Err(PostieError::UrlMalformat("empty Location header".into()));
+        if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+            return Err(PostieError::UrlMalformat(
+                "empty or invalid control char in Location header".into(),
+            ));
         }
 
-        if loc.contains("://") {
+        if find_scheme_delim(loc).is_some() {
             return Self::parse(loc);
         }
 
@@ -242,8 +266,8 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), P
         Some(idx) => {
             let host = &hostport[..idx];
             let port_str = &hostport[idx + 1..];
-            if host.is_empty() {
-                return Err(PostieError::UrlMalformat("missing host".into()));
+            if host.is_empty() || host.contains(':') {
+                return Err(PostieError::UrlMalformat("invalid host/port syntax".into()));
             }
             let port = parse_port(port_str)?;
             Ok((host.to_string(), port))
@@ -253,8 +277,8 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), P
 }
 
 fn parse_port(s: &str) -> Result<u16, PostieError> {
-    if s.is_empty() {
-        return Err(PostieError::UrlMalformat("empty port".into()));
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(PostieError::UrlMalformat(format!("invalid port: {s}")));
     }
     let port: u16 = s
         .parse()

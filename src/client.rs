@@ -5,7 +5,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-use flate2::write::{GzDecoder, ZlibDecoder};
+use flate2::write::{MultiGzDecoder, ZlibDecoder};
 
 use crate::base64;
 use crate::buf::{IoBuf, DEFAULT_IO_BUF_CAPACITY};
@@ -69,8 +69,8 @@ impl Write for Transport {
 
 enum BodyWriter<'a, W: Write> {
     Plain(&'a mut W),
-    Gzip(GzDecoder<&'a mut W>),
-    Zlib(ZlibDecoder<&'a mut W>),
+    Gzip(MultiGzDecoder<&'a mut W>, bool),
+    Zlib(ZlibDecoder<&'a mut W>, bool),
 }
 
 impl<'a, W: Write> BodyWriter<'a, W> {
@@ -82,37 +82,52 @@ impl<'a, W: Write> BodyWriter<'a, W> {
             .map(|s| s.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("gzip" | "x-gzip") => Self::Gzip(GzDecoder::new(out)),
-            Some("deflate") => Self::Zlib(ZlibDecoder::new(out)),
+            Some("gzip" | "x-gzip") => Self::Gzip(MultiGzDecoder::new(out), false),
+            Some("deflate") => Self::Zlib(ZlibDecoder::new(out), false),
             _ => Self::Plain(out),
         }
     }
 
     fn write_bytes(&mut self, data: &[u8]) -> Result<(), PostieError> {
+        if data.is_empty() {
+            return Ok(());
+        }
         match self {
             Self::Plain(w) => w
                 .write_all(data)
                 .map_err(|e| PostieError::WriteError(e.to_string())),
-            Self::Gzip(dec) => dec
-                .write_all(data)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
-            Self::Zlib(dec) => dec
-                .write_all(data)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+            Self::Gzip(dec, saw) => {
+                *saw = true;
+                dec.write_all(data)
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
+            }
+            Self::Zlib(dec, saw) => {
+                *saw = true;
+                dec.write_all(data)
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
+            }
         }
     }
 
     fn finish(self) -> Result<(), PostieError> {
         match self {
             Self::Plain(_) => Ok(()),
-            Self::Gzip(dec) => dec
-                .finish()
-                .map(|_| ())
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
-            Self::Zlib(dec) => dec
-                .finish()
-                .map(|_| ())
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+            Self::Gzip(dec, saw) => {
+                if !saw {
+                    return Ok(());
+                }
+                dec.finish()
+                    .map(|_| ())
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
+            }
+            Self::Zlib(dec, saw) => {
+                if !saw {
+                    return Ok(());
+                }
+                dec.finish()
+                    .map(|_| ())
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
+            }
         }
     }
 }
@@ -138,10 +153,11 @@ pub fn execute<W: Write, E: Write>(
     loop {
         let start = Instant::now();
         let mut stats = TransferStats::default();
-        let res = execute_once(config, out, stderr, start, &mut stats);
+        let can_retry = attempt < config.retry;
+        let res = execute_once(config, out, stderr, start, &mut stats, can_retry);
         stats.time_total = start.elapsed();
 
-        let should_retry = attempt < config.retry
+        let should_retry = can_retry
             && match &res {
                 Err(
                     PostieError::CouldntConnect(_)
@@ -149,6 +165,9 @@ pub fn execute<W: Write, E: Write>(
                     | PostieError::GotNothing
                     | PostieError::RecvError(_),
                 ) => true,
+                Err(PostieError::HttpReturnedError(code)) => {
+                    matches!(*code, 408 | 429 | 500 | 502 | 503 | 504)
+                }
                 Ok(()) => matches!(stats.http_code, 408 | 429 | 500 | 502 | 503 | 504),
                 _ => false,
             };
@@ -179,9 +198,10 @@ fn execute_once<W: Write, E: Write>(
     stderr: &mut E,
     start: Instant,
     stats: &mut TransferStats,
+    suppress_retryable_body: bool,
 ) -> Result<(), PostieError> {
     let mut initial_url = Url::parse(&config.url)?;
-    let deadline = config.max_time.map(|d| start + d);
+    let deadline = config.max_time.and_then(|d| start.checked_add(d));
 
     // 1. Prepare method, payload (-d, --json, -F, -T, -G), and cookies.
     let prepared = prepare_payload(config, &mut initial_url)?;
@@ -191,6 +211,7 @@ fn execute_once<W: Write, E: Write>(
     let mut upload_stream_path = prepared.upload_stream_path;
     let mut upload_stream_len = prepared.upload_stream_len;
     let mut content_type_default = prepared.content_type_default;
+    let mut body_stripped_on_redirect = false;
 
     if let Some(len) = upload_stream_len {
         stats.size_upload = len;
@@ -277,6 +298,7 @@ fn execute_once<W: Write, E: Write>(
                 upload_bytes.as_deref(),
                 content_type_default.as_deref(),
                 prepared.accept_default,
+                body_stripped_on_redirect,
             );
             let h2_refs: Vec<(&str, &str)> = h2_headers
                 .iter()
@@ -292,90 +314,114 @@ fn execute_once<W: Write, E: Write>(
 
             // Use a single event closure with `sink_slot` owning the `&mut W` borrow cleanly.
             let mut raw_out: Option<&mut W> = Some(&mut *out);
-            let h2_res = h2::exchange(
-                &mut transport,
-                &h2_refs,
-                upload_bytes.as_deref(),
-                is_head,
-                |event| match event {
-                    h2::H2Event::Headers(head) => {
-                        stats.time_starttransfer = start.elapsed();
-                        stats.http_code = head.status_code;
-                        stats.size_header = head.raw_header_bytes;
-                        if let Some(ct) = head.header("content-type") {
-                            stats.content_type = ct.to_string();
+            let h2_res = {
+                let sock_opt = match &transport {
+                    Transport::Plain(s) => s.try_clone().ok(),
+                    Transport::Tls(s) => s.sock.try_clone().ok(),
+                };
+                h2::exchange_with_deadline(
+                    &mut transport,
+                    &h2_refs,
+                    upload_bytes.as_deref(),
+                    is_head,
+                    deadline,
+                    |t| {
+                        if let Some(ref s) = sock_opt {
+                            let _ = s.set_read_timeout(t);
+                            let _ = s.set_write_timeout(t);
                         }
-                        let content_encoding = head.header("content-encoding");
-                        for (k, v) in &head.headers {
-                            if k.eq_ignore_ascii_case("set-cookie") {
-                                cookie_jar.store_set_cookie(v, &current_url);
+                    },
+                    |event| match event {
+                        h2::H2Event::Headers(head) => {
+                            stats.time_starttransfer = start.elapsed();
+                            stats.http_code = head.status_code;
+                            stats.size_header = head.raw_header_bytes;
+                            if let Some(ct) = head.header("content-type") {
+                                stats.content_type = ct.to_string();
                             }
-                        }
-
-                        raw_hdrs.clear();
-                        let status_line = format!("HTTP/2 {}\r\n", head.status_code);
-                        raw_hdrs.extend_from_slice(status_line.as_bytes());
-                        for (k, v) in &head.headers {
-                            raw_hdrs.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
-                        }
-                        raw_hdrs.extend_from_slice(b"\r\n");
-
-                        if config.verbose {
-                            let _ = writeln!(stderr, "< HTTP/2 {}", head.status_code);
+                            let content_encoding = head.header("content-encoding");
                             for (k, v) in &head.headers {
-                                let _ = writeln!(stderr, "< {k}: {v}");
-                            }
-                            let _ = writeln!(stderr, "<");
-                        }
-
-                        if let Some(loc) = head.header("location") {
-                            stats.redirect_url = current_url
-                                .resolve_location(loc)
-                                .map_or_else(|_| loc.to_string(), |u| u.as_effective_string());
-                            if config.follow_redirects
-                                && matches!(head.status_code, 301 | 302 | 303 | 307 | 308)
-                            {
-                                redirect_loc = Some(loc.to_string());
-                                if let Some(w) = raw_out.as_deref_mut() {
-                                    if config.include_headers {
-                                        w.write_all(&raw_hdrs)
-                                            .map_err(|e| PostieError::WriteError(e.to_string()))?;
-                                    }
-                                    dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
+                                if k.eq_ignore_ascii_case("set-cookie") {
+                                    cookie_jar.store_set_cookie(v, &current_url);
                                 }
+                            }
+
+                            raw_hdrs.clear();
+                            let status_line = format!("HTTP/2 {}\r\n", head.status_code);
+                            raw_hdrs.extend_from_slice(status_line.as_bytes());
+                            for (k, v) in &head.headers {
+                                raw_hdrs.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                            }
+                            raw_hdrs.extend_from_slice(b"\r\n");
+
+                            if config.verbose {
+                                let _ = writeln!(stderr, "< HTTP/2 {}", head.status_code);
+                                for (k, v) in &head.headers {
+                                    let _ = writeln!(stderr, "< {k}: {v}");
+                                }
+                                let _ = writeln!(stderr, "<");
+                            }
+
+                            if let Some(loc) = head.header("location") {
+                                stats.redirect_url = current_url
+                                    .resolve_location(loc)
+                                    .map_or_else(|_| loc.to_string(), |u| u.as_effective_string());
+                                if config.follow_redirects
+                                    && matches!(head.status_code, 301 | 302 | 303 | 307 | 308)
+                                {
+                                    redirect_loc = Some(loc.to_string());
+                                    if let Some(w) = raw_out.as_deref_mut() {
+                                        if config.include_headers {
+                                            w.write_all(&raw_hdrs).map_err(|e| {
+                                                PostieError::WriteError(e.to_string())
+                                            })?;
+                                        }
+                                        dump_headers_opt(
+                                            &raw_hdrs,
+                                            &mut dump_file,
+                                            dump_to_stdout,
+                                            w,
+                                        )?;
+                                    }
+                                    return Ok(false);
+                                }
+                            }
+
+                            body_out_status = Some(head.status_code);
+                            if suppress_retryable_body
+                                && matches!(head.status_code, 408 | 429 | 500 | 502 | 503 | 504)
+                            {
                                 return Ok(false);
                             }
-                        }
-
-                        body_out_status = Some(head.status_code);
-                        if config.fail_on_error && head.status_code >= 400 {
-                            return Err(PostieError::HttpReturnedError(head.status_code));
-                        }
-
-                        if let Some(w) = raw_out.as_deref_mut() {
-                            dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
-                            if config.include_headers || config.head_only {
-                                w.write_all(&raw_hdrs)
-                                    .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                            if config.fail_on_error && head.status_code >= 400 {
+                                return Err(PostieError::HttpReturnedError(head.status_code));
                             }
+
+                            if let Some(w) = raw_out.as_deref_mut() {
+                                dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
+                                if config.include_headers || config.head_only {
+                                    w.write_all(&raw_hdrs)
+                                        .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                                }
+                            }
+                            if is_head || head.status_code == 204 || head.status_code == 304 {
+                                return Ok(false);
+                            }
+                            if let Some(w) = raw_out.take() {
+                                sink_slot =
+                                    Some(BodyWriter::new(w, content_encoding, config.compressed));
+                            }
+                            Ok(true)
                         }
-                        if is_head || head.status_code == 204 || head.status_code == 304 {
-                            return Ok(false);
+                        h2::H2Event::Body(chunk) => {
+                            if let Some(sink) = sink_slot.as_mut() {
+                                sink.write_bytes(chunk)?;
+                            }
+                            Ok(true)
                         }
-                        if let Some(w) = raw_out.take() {
-                            sink_slot =
-                                Some(BodyWriter::new(w, content_encoding, config.compressed));
-                        }
-                        Ok(true)
-                    }
-                    h2::H2Event::Body(chunk) => {
-                        if let Some(sink) = sink_slot.as_mut() {
-                            sink.write_bytes(chunk)?;
-                        }
-                        Ok(true)
-                    }
-                },
-            );
+                    },
+                )
+            };
 
             if let Some(sink) = sink_slot {
                 let fin = sink.finish();
@@ -401,6 +447,7 @@ fn execute_once<W: Write, E: Write>(
                     &mut upload_stream_path,
                     &mut upload_stream_len,
                     &mut content_type_default,
+                    &mut body_stripped_on_redirect,
                 );
                 current_url = current_url.resolve_location(&loc)?;
                 continue;
@@ -430,6 +477,7 @@ fn execute_once<W: Write, E: Write>(
             },
             cookie_header: cookie_hdr.as_deref(),
             range_header: config.range.as_deref(),
+            strip_body_headers: body_stripped_on_redirect,
             content_length_override: upload_stream_len,
         };
         build_request_ex(
@@ -499,11 +547,16 @@ fn execute_once<W: Write, E: Write>(
             } else {
                 "1.1"
             };
-            let content_length = match parsed.content_length() {
-                Ok(v) => v,
-                Err(e) => break Err(e),
-            };
+            let has_te = parsed.has_transfer_encoding();
             let is_chunked = parsed.is_chunked();
+            let content_length = if has_te {
+                None
+            } else {
+                match parsed.content_length() {
+                    Ok(v) => v,
+                    Err(e) => break Err(e),
+                }
+            };
             let should_close = parsed.should_close();
             let location = parsed.header("Location").map(str::to_string);
             let content_encoding = parsed.header("Content-Encoding").map(str::to_string);
@@ -544,6 +597,11 @@ fn execute_once<W: Write, E: Write>(
         stats.http_code = status;
         stats.http_version = http_ver;
         stats.size_header = header_end as u64;
+        if let Some(ref loc) = location {
+            stats.redirect_url = current_url
+                .resolve_location(loc)
+                .map_or_else(|_| loc.clone(), |u| u.as_effective_string());
+        }
 
         // 6. Follow redirects (-L) with curl-compatible method switching and optional keep-alive reuse.
         if config.follow_redirects
@@ -594,12 +652,17 @@ fn execute_once<W: Write, E: Write>(
                 &mut upload_stream_path,
                 &mut upload_stream_len,
                 &mut content_type_default,
+                &mut body_stripped_on_redirect,
             );
             current_url = next_url;
             continue;
         }
 
-        // 7. Enforce -f (--fail) before writing headers or body.
+        // 7. Suppress retryable 5xx/429/408 output before emitting headers or body.
+        if suppress_retryable_body && matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+            return Ok(());
+        }
+        // Enforce -f (--fail) before writing headers or body.
         if config.fail_on_error && status >= 400 {
             return Err(PostieError::HttpReturnedError(status));
         }
@@ -669,16 +732,24 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
     let mut upload_stream_len = None;
 
     if !config.form_fields.is_empty() {
-        let boundary = "----PostieFormBoundary7d9e4f2a";
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        use std::hash::{BuildHasher, Hasher};
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+        );
+        let boundary = format!("----PostieBoundary{:016x}", h.finish());
         let mut buf = Vec::new();
         for field in &config.form_fields {
             buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            let esc_name = field.name.replace('\\', "\\\\").replace('"', "\\\"");
             match &field.value {
                 FormValue::Text(val) => {
                     buf.extend_from_slice(
                         format!(
-                            "Content-Disposition: form-data; name=\"{}\"\r\n\r\n{val}\r\n",
-                            field.name
+                            "Content-Disposition: form-data; name=\"{esc_name}\"\r\n\r\n{val}\r\n"
                         )
                         .as_bytes(),
                     );
@@ -693,11 +764,12 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
                     })?;
                     let ct = content_type
                         .as_deref()
-                        .unwrap_or("application/octet-stream");
+                        .unwrap_or("application/octet-stream")
+                        .replace(['\r', '\n', '\0'], "");
+                    let esc_file = filename.replace('\\', "\\\\").replace('"', "\\\"");
                     buf.extend_from_slice(
                         format!(
-                            "Content-Disposition: form-data; name=\"{}\"; filename=\"{filename}\"\r\nContent-Type: {ct}\r\n\r\n",
-                            field.name
+                            "Content-Disposition: form-data; name=\"{esc_name}\"; filename=\"{esc_file}\"\r\nContent-Type: {ct}\r\n\r\n"
                         )
                         .as_bytes(),
                     );
@@ -762,6 +834,7 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_redirect_method(
     status: u16,
     explicit_method: bool,
@@ -770,6 +843,7 @@ fn apply_redirect_method(
     upload_path: &mut Option<String>,
     upload_len: &mut Option<u64>,
     content_type_default: &mut Option<String>,
+    body_stripped: &mut bool,
 ) {
     match status {
         301 | 302 if *method == "POST" && !explicit_method => {
@@ -778,6 +852,7 @@ fn apply_redirect_method(
             *upload_path = None;
             *upload_len = None;
             *content_type_default = None;
+            *body_stripped = true;
         }
         303 if *method != "HEAD" => {
             *method = "GET".to_string();
@@ -785,6 +860,7 @@ fn apply_redirect_method(
             *upload_path = None;
             *upload_len = None;
             *content_type_default = None;
+            *body_stripped = true;
         }
         _ => {} // 307/308 preserve method and body.
     }
@@ -801,11 +877,24 @@ fn build_h2_headers(
     body: Option<&[u8]>,
     content_type_default: Option<&str>,
     accept_default: &str,
+    strip_body_headers: bool,
 ) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(16);
+    let custom_authority = config.headers.iter().find_map(|raw| {
+        let (k, v) = raw.split_once(':')?;
+        k.trim()
+            .eq_ignore_ascii_case("host")
+            .then(|| v.trim())
+            .filter(|v| !v.is_empty())
+    });
     out.push((":method".to_string(), method.to_string()));
     out.push((":scheme".to_string(), url.scheme.clone()));
-    out.push((":authority".to_string(), url.host_header()));
+    out.push((
+        ":authority".to_string(),
+        custom_authority
+            .map(str::to_string)
+            .unwrap_or_else(|| url.host_header()),
+    ));
     out.push((":path".to_string(), url.path_and_query.clone()));
 
     let mut has_ua = false;
@@ -861,7 +950,8 @@ fn build_h2_headers(
             out.push(("range".to_string(), format!("bytes={r}")));
         }
     }
-    if allow_auth && !has_cookie {
+    // CookieJar cookies are already domain/path/Secure-scoped per RFC 6265.
+    if !has_cookie {
         if let Some(c) = cookie_hdr {
             out.push(("cookie".to_string(), c.to_string()));
         }
@@ -883,9 +973,17 @@ fn build_h2_headers(
     }
 
     for raw in &config.headers {
+        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+            continue;
+        }
         if let Some((k, v)) = raw.split_once(':') {
             let kt = k.trim().to_ascii_lowercase();
             if kt == "host" {
+                continue;
+            }
+            if strip_body_headers
+                && (kt == "content-length" || kt == "content-type" || kt == "transfer-encoding")
+            {
                 continue;
             }
             if !allow_auth && (kt == "authorization" || kt == "cookie") {

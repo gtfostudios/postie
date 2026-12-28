@@ -1,6 +1,7 @@
 //! Synchronous zero-copy RFC 9113 HTTP/2 client (works over TLS ALPN `h2` and plain `h2c`).
 
 use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::error::PostieError;
 use crate::hpack;
@@ -25,8 +26,11 @@ const FLAG_PRIORITY: u8 = 0x20;
 const SETTINGS_ENABLE_PUSH: u16 = 0x2;
 const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 0x4;
 const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
+const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
+const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_FLOW_WINDOW: i64 = 0x7fff_ffff;
 const DEFAULT_FLOW_WINDOW: i64 = 65_535;
 const WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
 
@@ -172,13 +176,36 @@ pub fn exchange<S, F>(
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     is_head: bool,
-    mut on_event: F,
+    on_event: F,
 ) -> Result<(H2ResponseHead, u64), PostieError>
 where
     S: Read + Write,
     F: FnMut(H2Event<'_>) -> Result<bool, PostieError>,
 {
+    exchange_with_deadline(stream, headers, body, is_head, None, |_| {}, on_event)
+}
+
+/// Executes an HTTP/2 request on stream 1 while enforcing an optional end-to-end `deadline`.
+///
+/// # Errors
+/// Returns [`PostieError::Http2Error`] (exit 16), [`PostieError::Http2StreamError`] (exit 92),
+/// or [`PostieError::OperationTimedOut`] (exit 28).
+pub fn exchange_with_deadline<S, T, F>(
+    stream: &mut S,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    is_head: bool,
+    deadline: Option<Instant>,
+    mut set_timeout: T,
+    mut on_event: F,
+) -> Result<(H2ResponseHead, u64), PostieError>
+where
+    S: Read + Write,
+    T: FnMut(Option<Duration>),
+    F: FnMut(H2Event<'_>) -> Result<bool, PostieError>,
+{
     let mut peer_max_frame_size = DEFAULT_MAX_FRAME_SIZE;
+    let mut peer_initial_window_size = DEFAULT_FLOW_WINDOW;
     let mut conn_send_window = DEFAULT_FLOW_WINDOW;
     let mut stream_send_window = DEFAULT_FLOW_WINDOW;
     let mut hpack_dec = hpack::Decoder::default();
@@ -189,11 +216,13 @@ where
     // so TCP/TLS sends a single record instead of 5+ small writes.
     let mut out_buf = Vec::with_capacity(512);
     out_buf.extend_from_slice(CLIENT_PREFACE);
-    let mut settings_payload = [0u8; 12];
+    let mut settings_payload = [0u8; 18];
     settings_payload[0..2].copy_from_slice(&SETTINGS_ENABLE_PUSH.to_be_bytes());
     settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
     settings_payload[6..8].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
     settings_payload[8..12].copy_from_slice(&65_535u32.to_be_bytes());
+    settings_payload[12..14].copy_from_slice(&SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes());
+    settings_payload[14..18].copy_from_slice(&(MAX_HEADER_BLOCK_BYTES as u32).to_be_bytes());
     append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
 
     // 2. Encode request HEADERS (+ CONTINUATION if exceeding frame limit).
@@ -253,15 +282,30 @@ where
             &mut stream_send_window,
         );
     }
+    if let Some(dl) = deadline {
+        let rem = dl
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
+        set_timeout(Some(rem));
+    }
     write_all_mapped(stream, &out_buf)?;
     let _ = stream.flush();
 
     // 4. Receive frames until stream 1 finishes with END_STREAM.
     loop {
+        if let Some(dl) = deadline {
+            let rem = dl
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
+            set_timeout(Some(rem));
+        }
         let fh = read_frame_header(stream)?;
-        if fh.length > 16 * 1024 * 1024 {
+        // Enforce advertised SETTINGS_MAX_FRAME_SIZE (16 KiB) per RFC 9113 §4.2.
+        if fh.length > DEFAULT_MAX_FRAME_SIZE {
             return Err(PostieError::Http2Error(
-                "frame payload exceeds 16 MiB cap".into(),
+                "frame payload exceeds 16 KiB advertised SETTINGS_MAX_FRAME_SIZE".into(),
             ));
         }
         payload_buf.resize(fh.length, 0);
@@ -282,10 +326,17 @@ where
                         "SETTINGS on non-zero stream".into(),
                     ));
                 }
-                if fh.flags & FLAG_ACK == 0 {
+                if fh.flags & FLAG_ACK != 0 {
+                    if fh.length != 0 {
+                        return Err(PostieError::Http2Error(
+                            "SETTINGS ACK with non-zero length".into(),
+                        ));
+                    }
+                } else {
                     if fh.length % 6 != 0 {
                         return Err(PostieError::Http2Error("invalid SETTINGS length".into()));
                     }
+                    let mut window_grew = false;
                     for entry in payload_buf.as_chunks::<6>().0 {
                         let id = u16::from_be_bytes([entry[0], entry[1]]);
                         let val = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
@@ -304,18 +355,41 @@ where
                                         "invalid SETTINGS_INITIAL_WINDOW_SIZE".into(),
                                     ));
                                 }
-                                stream_send_window = i64::from(val);
+                                // RFC 9113 §6.9.2: apply delta relative to previous initial window
+                                let delta = i64::from(val) - peer_initial_window_size;
+                                peer_initial_window_size = i64::from(val);
+                                let next_win = stream_send_window + delta;
+                                if next_win > MAX_FLOW_WINDOW {
+                                    return Err(PostieError::Http2Error(
+                                        "stream flow-control window overflow".into(),
+                                    ));
+                                }
+                                if delta > 0 {
+                                    window_grew = true;
+                                }
+                                stream_send_window = next_win;
                             }
                             _ => {}
                         }
                     }
                     write_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+                    if window_grew && !body_done {
+                        send_available_data(
+                            stream,
+                            pending_body,
+                            &mut body_offset,
+                            &mut body_done,
+                            peer_max_frame_size,
+                            &mut conn_send_window,
+                            &mut stream_send_window,
+                        )?;
+                    }
                     let _ = stream.flush();
                 }
             }
             FRAME_PING => {
-                if fh.length != 8 {
-                    return Err(PostieError::Http2Error("invalid PING length".into()));
+                if fh.stream_id != 0 || fh.length != 8 {
+                    return Err(PostieError::Http2Error("invalid PING frame".into()));
                 }
                 if fh.flags & FLAG_ACK == 0 {
                     write_frame(stream, FRAME_PING, FLAG_ACK, 0, &payload_buf)?;
@@ -340,9 +414,21 @@ where
                     ));
                 }
                 if fh.stream_id == 0 {
-                    conn_send_window += i64::from(inc);
+                    let next = conn_send_window + i64::from(inc);
+                    if next > MAX_FLOW_WINDOW {
+                        return Err(PostieError::Http2Error(
+                            "connection flow-control window overflow".into(),
+                        ));
+                    }
+                    conn_send_window = next;
                 } else if fh.stream_id == 1 {
-                    stream_send_window += i64::from(inc);
+                    let next = stream_send_window + i64::from(inc);
+                    if next > MAX_FLOW_WINDOW {
+                        return Err(PostieError::Http2Error(
+                            "stream flow-control window overflow".into(),
+                        ));
+                    }
+                    stream_send_window = next;
                 }
                 if !body_done {
                     send_available_data(
@@ -358,8 +444,8 @@ where
                 }
             }
             FRAME_GOAWAY => {
-                if fh.length < 8 {
-                    return Err(PostieError::Http2Error("truncated GOAWAY frame".into()));
+                if fh.stream_id != 0 || fh.length < 8 {
+                    return Err(PostieError::Http2Error("invalid GOAWAY frame".into()));
                 }
                 let last_stream = u32::from_be_bytes([
                     payload_buf[0] & 0x7f,
@@ -378,22 +464,19 @@ where
                         "received GOAWAY last_stream={last_stream} error={err_code}"
                     )));
                 }
-                if final_head.is_some() {
-                    break;
-                }
+                // Graceful GOAWAY with last_stream >= 1: continue reading stream 1 until END_STREAM.
             }
             FRAME_RST_STREAM => {
+                if fh.length != 4 {
+                    return Err(PostieError::Http2Error("invalid RST_STREAM length".into()));
+                }
                 if fh.stream_id == 1 {
-                    let err_code = if fh.length >= 4 {
-                        u32::from_be_bytes([
-                            payload_buf[0],
-                            payload_buf[1],
-                            payload_buf[2],
-                            payload_buf[3],
-                        ])
-                    } else {
-                        0
-                    };
+                    let err_code = u32::from_be_bytes([
+                        payload_buf[0],
+                        payload_buf[1],
+                        payload_buf[2],
+                        payload_buf[3],
+                    ]);
                     return Err(PostieError::Http2StreamError(format!(
                         "stream 1 reset (error code {err_code})"
                     )));
@@ -401,6 +484,11 @@ where
             }
             FRAME_HEADERS if fh.stream_id == 1 => {
                 let slice = strip_padding_and_priority(&payload_buf, fh.flags)?;
+                if slice.len() > MAX_HEADER_BLOCK_BYTES {
+                    return Err(PostieError::Http2Error(
+                        "HEADERS block exceeds 64 KiB cap".into(),
+                    ));
+                }
                 header_block.clear();
                 header_block.extend_from_slice(slice);
                 header_end_stream = fh.flags & FLAG_END_STREAM != 0;
@@ -432,6 +520,16 @@ where
                 }
             }
             FRAME_CONTINUATION if fh.stream_id == 1 => {
+                if !awaiting_continuation {
+                    return Err(PostieError::Http2Error(
+                        "unsolicited CONTINUATION frame".into(),
+                    ));
+                }
+                if header_block.len().saturating_add(payload_buf.len()) > MAX_HEADER_BLOCK_BYTES {
+                    return Err(PostieError::Http2Error(
+                        "CONTINUATION header block exceeds 64 KiB cap".into(),
+                    ));
+                }
                 header_block.extend_from_slice(&payload_buf);
                 if fh.flags & FLAG_END_HEADERS != 0 {
                     awaiting_continuation = false;
@@ -630,10 +728,27 @@ where
             .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header name".into()))?;
         let val = String::from_utf8(v)
             .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header value".into()))?;
+        if name
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_uppercase())
+            || val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        {
+            return Err(PostieError::Http2Error(
+                "invalid control char or uppercase byte in HTTP/2 header".into(),
+            ));
+        }
         if name == ":status" {
+            if val.len() != 3 || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(PostieError::Http2Error(format!("invalid :status {val}")));
+            }
             status_code = val
                 .parse::<u16>()
                 .map_err(|_| PostieError::Http2Error(format!("invalid :status {val}")))?;
+            if !(100..=599).contains(&status_code) {
+                return Err(PostieError::Http2Error(format!(
+                    "out-of-range :status {status_code}"
+                )));
+            }
         } else if !name.starts_with(':') {
             raw_bytes += (name.len() + val.len() + 4) as u64;
             headers.push((name, val));

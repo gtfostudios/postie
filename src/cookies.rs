@@ -110,10 +110,17 @@ impl CookieJar {
             return;
         };
         let name = raw_name.trim().to_string();
-        if name.is_empty() {
+        let value = raw_value.trim().to_string();
+        if name.is_empty()
+            || name
+                .bytes()
+                .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
+            || value
+                .bytes()
+                .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
+        {
             return;
         }
-        let value = raw_value.trim().to_string();
 
         let req_host = url.host.to_ascii_lowercase();
         let mut domain = req_host.clone();
@@ -123,6 +130,7 @@ impl CookieJar {
         let mut http_only = false;
         let mut expires = 0u64;
         let mut expired = false;
+        let mut saw_max_age = false;
 
         for attr in parts {
             let a = attr.trim();
@@ -134,23 +142,34 @@ impl CookieJar {
                 let val = v.trim();
                 if key.eq_ignore_ascii_case("domain") {
                     let cand = val.trim_start_matches('.').to_ascii_lowercase();
-                    if !cand.is_empty() && domain_matches(&req_host, &cand, true) {
-                        domain = cand;
-                        include_subdomains = true;
+                    // RFC 6265 §5.3 step 6: discard cookies with unmatched Domain or single-label TLD
+                    if cand.is_empty()
+                        || !cand.contains('.')
+                        || !domain_matches(&req_host, &cand, true)
+                    {
+                        return;
                     }
+                    domain = cand;
+                    include_subdomains = true;
                 } else if key.eq_ignore_ascii_case("path") {
-                    if val.starts_with('/') {
+                    if val.starts_with('/')
+                        && !val
+                            .bytes()
+                            .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
+                    {
                         path = val.to_string();
                     }
                 } else if key.eq_ignore_ascii_case("max-age") {
                     if let Ok(secs) = val.parse::<i64>() {
+                        saw_max_age = true;
                         if secs <= 0 {
                             expired = true;
                         } else {
+                            expired = false;
                             expires = now_unix().saturating_add(secs as u64);
                         }
                     }
-                } else if key.eq_ignore_ascii_case("expires") {
+                } else if key.eq_ignore_ascii_case("expires") && !saw_max_age {
                     if let Some(ts) = parse_http_date_unix(val) {
                         if ts <= now_unix() {
                             expired = true;
@@ -224,6 +243,12 @@ impl CookieJar {
             if c.expires != 0 && c.expires <= now {
                 continue;
             }
+            if [&c.domain, &c.path, &c.name, &c.value].iter().any(|f| {
+                f.bytes()
+                    .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
+            }) {
+                continue;
+            }
             let prefix = if c.http_only { "#HttpOnly_" } else { "" };
             let dom = if c.include_subdomains && !c.domain.starts_with('.') {
                 format!(".{}", c.domain)
@@ -241,6 +266,20 @@ impl CookieJar {
                 c.path, c.expires, c.name, c.value
             ));
         }
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| {
+                    PostieError::WriteError(format!("cannot create cookie jar {path}: {e}"))
+                })?
+        };
+        #[cfg(not(unix))]
         let mut file = fs::File::create(path).map_err(|e| {
             PostieError::WriteError(format!("cannot create cookie jar {path}: {e}"))
         })?;
@@ -343,6 +382,9 @@ fn parse_http_date_unix(s: &str) -> Option<u64> {
         _ => return None,
     };
     let year: i64 = parts[idx + 2].parse().ok()?;
+    if !(1601..=9999).contains(&year) || !(1..=31).contains(&day) {
+        return None;
+    }
     let hms: Vec<&str> = parts[idx + 3].split(':').collect();
     if hms.len() != 3 {
         return None;
@@ -350,6 +392,9 @@ fn parse_http_date_unix(s: &str) -> Option<u64> {
     let hour: i64 = hms[0].parse().ok()?;
     let min: i64 = hms[1].parse().ok()?;
     let sec: i64 = hms[2].parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
     let days = days_from_civil(year, mon, day);
     let secs = days * 86_400 + hour * 3600 + min * 60 + sec;
     u64::try_from(secs).ok()

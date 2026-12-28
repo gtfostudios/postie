@@ -132,11 +132,7 @@ fn build_client_config(
     } else {
         let roots = if let Some(path) = cacert {
             let mut store = RootCertStore::empty();
-            for cert in load_pem_certs(path)? {
-                store
-                    .add(cert)
-                    .map_err(|e| PostieError::PeerFailedVerification(e.to_string()))?;
-            }
+            store.add_parsable_certificates(load_pem_certs(path)?);
             Arc::new(store)
         } else if let Some(env_path) = std::env::var_os("CURL_CA_BUNDLE")
             .or_else(|| std::env::var_os("SSL_CERT_FILE"))
@@ -144,11 +140,7 @@ fn build_client_config(
             .filter(|s| !s.is_empty())
         {
             let mut store = RootCertStore::empty();
-            for cert in load_pem_certs(&env_path)? {
-                store
-                    .add(cert)
-                    .map_err(|e| PostieError::PeerFailedVerification(e.to_string()))?;
-            }
+            store.add_parsable_certificates(load_pem_certs(&env_path)?);
             Arc::new(store)
         } else {
             default_roots()
