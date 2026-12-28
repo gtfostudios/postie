@@ -15,6 +15,7 @@ pub enum PostieError {
     WriteError(String),
     ReadFileError(String),
     OperationTimedOut(String),
+    RangeError(String),
     SslConnectError(String),
     TooManyRedirects(usize),
     GotNothing,
@@ -39,6 +40,7 @@ impl PostieError {
             Self::WriteError(_) => 23,
             Self::ReadFileError(_) => 26,
             Self::OperationTimedOut(_) => 28,
+            Self::RangeError(_) => 33,
             Self::SslConnectError(_) => 35,
             Self::TooManyRedirects(_) => 47,
             Self::GotNothing => 52,
@@ -65,6 +67,9 @@ impl fmt::Display for PostieError {
             Self::WriteError(msg) => write!(f, "Failed writing body: {msg}"),
             Self::ReadFileError(msg) => write!(f, "Failed reading file: {msg}"),
             Self::OperationTimedOut(msg) => write!(f, "Operation timed out: {msg}"),
+            Self::RangeError(msg) => {
+                write!(f, "HTTP server doesn't seem to support byte ranges: {msg}")
+            }
             Self::SslConnectError(msg) => write!(f, "SSL connect error: {msg}"),
             Self::TooManyRedirects(n) => write!(f, "Maximum ({n}) redirects followed"),
             Self::GotNothing => write!(f, "Empty reply from server"),

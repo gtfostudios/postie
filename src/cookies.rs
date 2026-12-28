@@ -7,6 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::PostieError;
 use crate::url::Url;
 
+/// RFC 6265bis `SameSite` attribute policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SameSite {
+    #[default]
+    Lax,
+    Strict,
+    None,
+}
+
 /// Single stored HTTP cookie.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cookie {
@@ -15,6 +24,7 @@ pub struct Cookie {
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
+    pub same_site: SameSite,
     /// Unix timestamp in seconds (`0` indicates a session cookie).
     pub expires: u64,
     pub name: String,
@@ -46,6 +56,7 @@ impl CookieJar {
                         path: "/".to_string(),
                         secure: false,
                         http_only: false,
+                        same_site: SameSite::Lax,
                         expires: 0,
                         name: name.trim().to_string(),
                         value: value.trim().to_string(),
@@ -93,6 +104,7 @@ impl CookieJar {
                 path,
                 secure,
                 http_only,
+                same_site: SameSite::Lax,
                 expires,
                 name,
                 value,
@@ -128,6 +140,8 @@ impl CookieJar {
         let mut path = default_cookie_path(url.path());
         let mut secure = false;
         let mut http_only = false;
+        let mut same_site = SameSite::Lax;
+        let mut has_domain_attr = false;
         let mut expires = 0u64;
         let mut expired = false;
         let mut saw_max_age = false;
@@ -151,6 +165,7 @@ impl CookieJar {
                     }
                     domain = cand;
                     include_subdomains = true;
+                    has_domain_attr = true;
                 } else if key.eq_ignore_ascii_case("path") {
                     if val.starts_with('/')
                         && !val
@@ -158,6 +173,14 @@ impl CookieJar {
                             .any(|b| matches!(b, b'\r' | b'\n' | b'\0' | b'\t'))
                     {
                         path = val.to_string();
+                    }
+                } else if key.eq_ignore_ascii_case("samesite") {
+                    if val.eq_ignore_ascii_case("strict") {
+                        same_site = SameSite::Strict;
+                    } else if val.eq_ignore_ascii_case("lax") {
+                        same_site = SameSite::Lax;
+                    } else if val.eq_ignore_ascii_case("none") {
+                        same_site = SameSite::None;
                     }
                 } else if key.eq_ignore_ascii_case("max-age") {
                     if let Ok(secs) = val.parse::<i64>() {
@@ -185,6 +208,25 @@ impl CookieJar {
             }
         }
 
+        // RFC 6265bis: SameSite=None requires Secure attribute.
+        if same_site == SameSite::None && !secure {
+            return;
+        }
+        // RFC 6265bis: Secure cookies may only be set from HTTPS origins.
+        if secure && !url.is_https() {
+            return;
+        }
+        // RFC 6265bis §5.7: __Secure- prefix requires Secure and HTTPS origin.
+        if name.starts_with("__Secure-") && (!secure || !url.is_https()) {
+            return;
+        }
+        // RFC 6265bis §5.7: __Host- prefix requires Secure, HTTPS, no Domain attr, and Path=/.
+        if name.starts_with("__Host-")
+            && (!secure || !url.is_https() || has_domain_attr || path != "/")
+        {
+            return;
+        }
+
         if expired {
             self.cookies
                 .retain(|c| !(c.name == name && c.domain == domain && c.path == path));
@@ -197,6 +239,7 @@ impl CookieJar {
             path,
             secure,
             http_only,
+            same_site,
             expires,
             name,
             value,
@@ -342,14 +385,14 @@ fn path_matches(req_path: &str, cookie_path: &str) -> bool {
     false
 }
 
-fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
 /// Parses IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix seconds.
-fn parse_http_date_unix(s: &str) -> Option<u64> {
+pub(crate) fn parse_http_date_unix(s: &str) -> Option<u64> {
     let cleaned = s.replace('-', " ");
     let parts: Vec<&str> = cleaned.split_ascii_whitespace().collect();
     if parts.len() < 5 {
@@ -443,5 +486,36 @@ mod tests {
         let mut jar2 = CookieJar::new();
         jar2.load_arg(path, &u).unwrap();
         assert_eq!(jar2.cookie_header(&u).as_deref(), Some("tok=xyz"));
+    }
+
+    #[test]
+    fn rfc6265bis_samesite_and_cookie_prefixes() {
+        let mut jar = CookieJar::new();
+        let https = Url::parse("https://app.example.com/login").unwrap();
+        let http = Url::parse("http://app.example.com/login").unwrap();
+
+        // SameSite=None without Secure is rejected; with Secure is accepted.
+        jar.store_set_cookie("bad_none=1; SameSite=None", &https);
+        jar.store_set_cookie("good_none=1; SameSite=None; Secure; Path=/", &https);
+        assert_eq!(jar.cookie_header(&https).as_deref(), Some("good_none=1"));
+
+        // __Secure- requires Secure + HTTPS.
+        jar.store_set_cookie("__Secure-bad1=1; Path=/", &https);
+        jar.store_set_cookie("__Secure-bad2=1; Secure; Path=/", &http);
+        jar.store_set_cookie("__Secure-ok=1; Secure; Path=/", &https);
+
+        // __Host- requires Secure + HTTPS + no Domain + Path=/.
+        jar.store_set_cookie(
+            "__Host-bad_dom=1; Secure; Domain=example.com; Path=/",
+            &https,
+        );
+        jar.store_set_cookie("__Host-bad_path=1; Secure; Path=/login", &https);
+        jar.store_set_cookie("__Host-ok=1; Secure; Path=/", &https);
+
+        let hdr = jar.cookie_header(&https).unwrap();
+        assert!(hdr.contains("__Secure-ok=1"));
+        assert!(hdr.contains("__Host-ok=1"));
+        assert!(!hdr.contains("__Secure-bad"));
+        assert!(!hdr.contains("__Host-bad"));
     }
 }

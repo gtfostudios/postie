@@ -24,10 +24,15 @@ enum State {
     Done,
 }
 
-/// Incremental chunked transfer decoder using O(1) state and zero heap copies.
+const MAX_TRAILER_BYTES: usize = 64 * 1024;
+
+/// Incremental chunked transfer decoder using O(1) body state and bounded trailer capture.
 pub struct ChunkDecoder {
     state: State,
     decoded_bytes: u64,
+    trailer_line: Vec<u8>,
+    trailer_bytes: usize,
+    trailers: Vec<(String, String)>,
 }
 
 impl Default for ChunkDecoder {
@@ -47,6 +52,9 @@ impl ChunkDecoder {
                 saw_cr: false,
             },
             decoded_bytes: 0,
+            trailer_line: Vec::new(),
+            trailer_bytes: 0,
+            trailers: Vec::new(),
         }
     }
 
@@ -58,6 +66,17 @@ impl ChunkDecoder {
     #[must_use]
     pub const fn decoded_bytes(&self) -> u64 {
         self.decoded_bytes
+    }
+
+    /// Returns captured trailing headers once decoding finishes.
+    #[must_use]
+    pub fn trailers(&self) -> &[(String, String)] {
+        &self.trailers
+    }
+
+    /// Takes ownership of captured trailing headers.
+    pub fn take_trailers(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.trailers)
     }
 
     /// Decodes chunked bytes from `input`, writing payload slices directly to `out`.
@@ -174,7 +193,7 @@ impl ChunkDecoder {
                         saw_cr: false,
                     };
                 }
-                // 3. Consume optional trailer headers until the terminating empty CRLF line.
+                // 3. Parse and capture optional trailer headers until the terminating empty CRLF line.
                 State::ReadTrailers {
                     at_line_start,
                     saw_cr,
@@ -185,20 +204,41 @@ impl ChunkDecoder {
                         if b != b'\n' {
                             return Err(PostieError::RecvError("malformed chunk trailer".into()));
                         }
-                        self.state = if at_line_start {
-                            State::Done
+                        if at_line_start {
+                            self.state = State::Done;
                         } else {
-                            State::ReadTrailers {
+                            if let Ok(line) = std::str::from_utf8(&self.trailer_line) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    let name = k.trim();
+                                    if !name.is_empty()
+                                        && !name.bytes().any(|c| c == b' ' || c == b'\t')
+                                    {
+                                        self.trailers.push((
+                                            name.to_string(),
+                                            v.trim_matches(|c| c == ' ' || c == '\t').to_string(),
+                                        ));
+                                    }
+                                }
+                            }
+                            self.trailer_line.clear();
+                            self.state = State::ReadTrailers {
                                 at_line_start: true,
                                 saw_cr: false,
-                            }
-                        };
+                            };
+                        }
                     } else if b == b'\r' {
                         self.state = State::ReadTrailers {
                             at_line_start,
                             saw_cr: true,
                         };
                     } else {
+                        self.trailer_bytes = self.trailer_bytes.saturating_add(1);
+                        if self.trailer_bytes > MAX_TRAILER_BYTES {
+                            return Err(PostieError::RecvError(
+                                "chunked trailers exceed 64 KiB cap".into(),
+                            ));
+                        }
+                        self.trailer_line.push(b);
                         self.state = State::ReadTrailers {
                             at_line_start: false,
                             saw_cr: false,
@@ -237,6 +277,10 @@ mod tests {
         assert!(dec.is_done());
         assert_eq!(dec.decoded_bytes(), 11);
         assert_eq!(out, b"hello world");
+        assert_eq!(
+            dec.trailers(),
+            &[("X-Trailer".to_string(), "yes".to_string())]
+        );
     }
 
     #[test]

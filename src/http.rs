@@ -193,13 +193,17 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
 pub struct RequestExtras<'a> {
     pub http10: bool,
     pub keep_alive: bool,
+    pub request_target: Option<&'a str>,
+    pub proxy_auth: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub referer: Option<&'a str>,
     pub accept_default: &'a str,
     pub content_type_default: Option<&'a str>,
     pub accept_encoding: Option<&'a str>,
+    pub available_dictionary: Option<&'a str>,
     pub cookie_header: Option<&'a str>,
     pub range_header: Option<&'a str>,
+    pub auth_header_override: Option<&'a str>,
     pub strip_body_headers: bool,
     pub content_length_override: Option<u64>,
 }
@@ -253,7 +257,8 @@ pub fn build_request_ex(
         "HTTP/1.1"
     };
     let clean_method = strip_crlf_nul(method);
-    let _ = write!(head, "{clean_method} {} {proto}\r\n", url.path_and_query);
+    let target = extras.request_target.unwrap_or(&url.path_and_query);
+    let _ = write!(head, "{clean_method} {target} {proto}\r\n");
 
     // 2. Index custom header overrides/suppressions (case-insensitive).
     let mut has_host = false;
@@ -327,6 +332,9 @@ pub fn build_request_ex(
             let _ = write!(head, "Accept-Encoding: {ae}\r\n");
         }
     }
+    if let Some(ad) = extras.available_dictionary {
+        let _ = write!(head, "Available-Dictionary: {}\r\n", strip_crlf_nul(ad));
+    }
     if !has_range {
         if let Some(rng) = extras.range_header {
             let _ = write!(head, "Range: bytes={}\r\n", strip_crlf_nul(rng));
@@ -338,8 +346,17 @@ pub fn build_request_ex(
             let _ = write!(head, "Cookie: {}\r\n", strip_crlf_nul(cookie));
         }
     }
+    if let Some(pa) = extras.proxy_auth {
+        let _ = write!(
+            head,
+            "Proxy-Authorization: Basic {}\r\n",
+            strip_crlf_nul(pa)
+        );
+    }
     if allow_auth && !has_auth {
-        if let Some(encoded) = basic_auth {
+        if let Some(ovr) = extras.auth_header_override {
+            let _ = write!(head, "Authorization: {}\r\n", strip_crlf_nul(ovr));
+        } else if let Some(encoded) = basic_auth {
             let _ = write!(head, "Authorization: Basic {encoded}\r\n");
         }
     }
@@ -402,6 +419,23 @@ pub fn build_request_ex(
     if let Some(payload) = body {
         buf.extend_from_slice(payload);
     }
+}
+
+/// Parses an RFC 9110 §10.2.3 `Retry-After` header value (delta-seconds or HTTP-date).
+#[must_use]
+pub fn parse_retry_after(raw: &str, now_unix: u64) -> Option<std::time::Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs = trimmed.parse::<u64>().ok()?;
+        return Some(std::time::Duration::from_secs(secs));
+    }
+    let target = crate::cookies::parse_http_date_unix(trimmed)?;
+    Some(std::time::Duration::from_secs(
+        target.saturating_sub(now_unix),
+    ))
 }
 
 fn strip_crlf_nul(s: &str) -> std::borrow::Cow<'_, str> {

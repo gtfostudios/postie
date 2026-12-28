@@ -2,6 +2,29 @@
 
 All notable changes to `postie` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased (0.2.0)
+
+### Added
+- **`sqwsh::http` codec integration (`src/encoding.rs`)**: Wired `sqwsh` (`default-features = false, features = ["http-codecs"]`) for `--compressed` decoding of `gzip`/`x-gzip`, `deflate` (zlib with raw RFC 1951 fallback), `br`, and `zstd` (RFC 8878), reversed stacked `Content-Encoding` chains (capped at depth 8), bomb limits (256 MiB output cap, 100x ratio after 1 MiB grace), and RFC 9842 shared-dictionary `dcz`/`dcb` decoding (`--dictionary <file>` + `Available-Dictionary` header).
+- **Happy Eyeballs v2 (`src/eyeballs.rs`)**: Dual-stack IPv6-first address interleaving and 250 ms staggered TCP connection racing (RFC 8305) honoring `--connect-timeout` and `--max-time`.
+- **Proxy support (`src/proxy.rs`)**: `-x`/`--proxy`, `--proxy-user`, `--noproxy`, and `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` env vars (supporting `*`, suffixes, `host:port`, and IPv4/IPv6 CIDR). Supports HTTP absolute-form forwarding, HTTP `CONNECT` tunneling (over HTTP and HTTPS proxies), and SOCKS5/SOCKS5H (RFC 1928/1929, remote DNS `ATYP=0x03` for `socks5h://`).
+- **HTTP Digest auth (`src/digest.rs`)**: Zero-dependency pure-Rust RFC 7616 Digest authentication (`--digest`) supporting `SHA-256`, `SHA-256-sess`, `MD5`, `MD5-sess`, and `qop=auth` over both HTTP/1.1 and HTTP/2.
+- **`.netrc` credentials (`src/netrc.rs`)**: `-n`/`--netrc` and `--netrc-file <path>` supporting `machine`, `default`, `login`, `password`, `account`, `macdef`, and `#` comments.
+- **mTLS client certificates (`src/tls.rs`)**: `--cert <file>` and `--key <file>` supporting PKCS#8, PKCS#1 RSA, and SEC1 EC PEM private keys (or embedded key inside `--cert`).
+- **Resume downloads (`src/cli.rs`, `src/lib.rs`, `src/client.rs`)**: `-C -` / `--continue-at <offset>` sending `Range: bytes=<offset>-`, appending on `206` (validating `Content-Range`), restarting on `200`, and exiting `0` when `416` matches total file size (`RangeError` exit `33` otherwise).
+- **RFC 6265bis cookies (`src/cookies.rs`)**: `SameSite` attribute parsing (rejecting `SameSite=None` without `Secure`), `Secure` origin enforcement, and `__Secure-` / `__Host-` cookie prefix validation.
+- **`Retry-After` & safe mid-body retries (`src/http.rs`, `src/client.rs`, `src/lib.rs`)**: Parses delta-seconds and HTTP-date `Retry-After` values (clamped to 120s / remaining `--max-time`); rewinds/truncates seekable `-o` files on mid-body failure and skips mid-body retry on stdout.
+- **Loopback integration & RFC test suite (`tests/features_and_rfcs.rs`)**: Expanded suite to `72` passing Rust tests (`40` unit, `10` `features_and_rfcs`, `12` `integration`, `10` `rfc_conformance`).
+
+### Fixed
+- **TLS session resumption (`src/tls.rs`, `src/client.rs`)**: Build `Arc<ClientConfig>` lazily once per invocation with in-memory session ticket caching and reuse it across redirects, retries, and tunneled HTTPS connections.
+- **HTTP/2 RFC 9113 strictness, trailers, reuse, and streaming (`src/h2.rs`, `src/chunked.rs`, `src/client.rs`)**:
+  - Reject `RST_STREAM`, `HEADERS`, `CONTINUATION`, and `DATA` on stream `0` as `PROTOCOL_ERROR` (exit `16`).
+  - Validate trailing `HEADERS` contain no pseudo-headers (`PROTOCOL_ERROR`, exit `16`).
+  - Capture trailing headers on both HTTP/1.1 chunked (bounded at 64 KiB) and HTTP/2, surfacing them in `-D`, `-i`, `-v`, and `TransferStats::trailers`.
+  - Reuse HTTP/2 connections (`H2ConnState`) across same-origin redirects and Digest `401` challenges with automatic reconnect if an idle peer closes the socket.
+  - Stream `-T <path>` uploads in 16 KiB chunks over HTTP/2 (`H2Body::Reader`) instead of buffering the entire file with `fs::read`.
+
 ## 0.1.0 - 2026-12-27
 
 Initial release of `postie`, a clean-room, `#![forbid(unsafe_code)]`, synchronous Rust HTTP/1.1, HTTP/2, and TLS CLI with curl-compatible flags and a built-in `--stat` timing waterfall.

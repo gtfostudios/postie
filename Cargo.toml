@@ -11,9 +11,11 @@ keywords = ["http", "http2", "curl", "cli", "networking"]
 categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
+bytes = "1"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
+sqwsh = { path = "../sqwsh", default-features = false, features = ["http-codecs"] }
 webpki-roots = "1"
 
 [dev-dependencies]

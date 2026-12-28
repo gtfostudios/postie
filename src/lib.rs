@@ -7,39 +7,147 @@ pub mod chunked;
 pub mod cli;
 pub mod client;
 pub mod cookies;
+pub mod digest;
+pub mod encoding;
 pub mod error;
+pub mod eyeballs;
 pub mod h2;
 pub mod hpack;
 pub mod http;
+pub mod netrc;
+pub mod proxy;
 pub mod stat;
 pub mod tls;
 pub mod url;
 pub mod writeout;
 
-use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
-use crate::cli::{help_text, Config, VERSION};
+use crate::cli::{help_text, Config, ContinueAt, VERSION};
 use crate::error::PostieError;
 use crate::url::Url;
 use crate::writeout::format_write_out_streams;
 
-/// Lazily opens `-o <file>` on first write so `-f` failures never clobber target files.
+/// Output sink supporting lazy open (`-f` safety), `-C -` resume/truncate, and mid-body rewind.
 enum OutputSink<W: Write> {
-    Stdout(W),
+    Stdout {
+        writer: W,
+        bytes_written: u64,
+    },
     Discard,
     File {
         path: String,
         writer: Option<BufWriter<File>>,
+        initial_offset: u64,
+        append_mode: bool,
+        bytes_written: u64,
     },
 }
 
 impl<W: Write> OutputSink<W> {
     fn ensure_file(&mut self) -> io::Result<()> {
-        if let Self::File { path, writer } = self {
+        if let Self::File {
+            path,
+            writer,
+            initial_offset,
+            append_mode,
+            ..
+        } = self
+        {
             if writer.is_none() {
-                let file = File::create(path)?;
+                let mut file = if *append_mode {
+                    let f = OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(false)
+                        .open(path)?;
+                    let mut f = f;
+                    f.set_len(*initial_offset)?;
+                    f.seek(SeekFrom::Start(*initial_offset))?;
+                    f
+                } else {
+                    File::create(path)?
+                };
+                if !*append_mode {
+                    let _ = file.seek(SeekFrom::Start(0));
+                }
                 *writer = Some(BufWriter::new(file));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> client::TransferSink for OutputSink<W> {
+    fn bytes_written(&self) -> u64 {
+        match self {
+            Self::Stdout { bytes_written, .. } => *bytes_written,
+            Self::Discard => 0,
+            Self::File { bytes_written, .. } => *bytes_written,
+        }
+    }
+
+    fn can_reset(&self) -> bool {
+        !matches!(self, Self::Stdout { .. })
+    }
+
+    fn reset_for_retry(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stdout { .. } => Ok(()),
+            Self::Discard => Ok(()),
+            Self::File {
+                writer,
+                initial_offset,
+                bytes_written,
+                ..
+            } => {
+                if let Some(w) = writer.as_mut() {
+                    w.flush()?;
+                    let file = w.get_mut();
+                    file.set_len(*initial_offset)?;
+                    file.seek(SeekFrom::Start(*initial_offset))?;
+                }
+                *bytes_written = 0;
+                Ok(())
+            }
+        }
+    }
+
+    fn prepare_resume_append(&mut self, offset: u64) -> io::Result<()> {
+        if let Self::File {
+            initial_offset,
+            append_mode,
+            writer,
+            bytes_written,
+            ..
+        } = self
+        {
+            *initial_offset = offset;
+            *append_mode = true;
+            *bytes_written = 0;
+            *writer = None;
+        }
+        Ok(())
+    }
+
+    fn prepare_truncate_restart(&mut self) -> io::Result<()> {
+        if let Self::File {
+            initial_offset,
+            append_mode,
+            writer,
+            bytes_written,
+            ..
+        } = self
+        {
+            *initial_offset = 0;
+            *append_mode = false;
+            *bytes_written = 0;
+            if let Some(w) = writer.as_mut() {
+                w.flush()?;
+                let file = w.get_mut();
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
             }
         }
         Ok(())
@@ -49,15 +157,26 @@ impl<W: Write> OutputSink<W> {
 impl<W: Write> Write for OutputSink<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Stdout(w) => w.write(buf),
+            Self::Stdout {
+                writer,
+                bytes_written,
+            } => {
+                let n = writer.write(buf)?;
+                *bytes_written += n as u64;
+                Ok(n)
+            }
             Self::Discard => Ok(buf.len()),
             Self::File { .. } => {
                 self.ensure_file()?;
                 if let Self::File {
-                    writer: Some(w), ..
+                    writer: Some(w),
+                    bytes_written,
+                    ..
                 } = self
                 {
-                    w.write(buf)
+                    let n = w.write(buf)?;
+                    *bytes_written += n as u64;
+                    Ok(n)
                 } else {
                     Ok(0)
                 }
@@ -67,7 +186,7 @@ impl<W: Write> Write for OutputSink<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Stdout(w) => w.flush(),
+            Self::Stdout { writer, .. } => writer.flush(),
             Self::Discard => Ok(()),
             Self::File {
                 writer: Some(w), ..
@@ -106,7 +225,7 @@ where
     if config.show_version {
         let _ = writeln!(
             stdout,
-            "postie {VERSION} (HTTP/1.1, HTTP/2, rustls/ring, zlib-rs)"
+            "postie {VERSION} (HTTP/1.1, HTTP/2, rustls/ring, sqwsh[gzip,deflate,br,zstd,dcb,dcz])"
         );
         return 0;
     }
@@ -129,24 +248,39 @@ where
         None
     };
 
+    let resume_offset = match (config.continue_at, output_path.as_deref()) {
+        (Some(ContinueAt::Offset(n)), _) => Some(n),
+        (Some(ContinueAt::Auto), Some(path)) if !is_discard_path(path) => std::fs::metadata(path)
+            .ok()
+            .map(|m| m.len())
+            .filter(|&l| l > 0),
+        _ => None,
+    };
+
     let (result, stats) = match output_path.as_deref() {
         Some(path) if is_discard_path(path) => {
             let mut sink = OutputSink::<W>::Discard;
-            client::execute(&config, &mut sink, &mut stderr)
+            client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset)
         }
         Some(path) => {
             let mut sink = OutputSink::<W>::File {
                 path: path.to_string(),
                 writer: None,
+                initial_offset: 0,
+                append_mode: false,
+                bytes_written: 0,
             };
-            let res = client::execute(&config, &mut sink, &mut stderr);
+            let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
             if res.0.is_ok() {
-                // Create empty output file on successful 0-byte transfer, matching curl.
-                if let Err(e) = sink.ensure_file().and_then(|()| sink.flush()) {
-                    let err = PostieError::WriteError(e.to_string());
-                    emit_error(&config, &err, &mut stderr);
-                    emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
-                    return err.exit_code();
+                // Only create an empty file when we weren't already complete via 416 resume.
+                let already_done = res.1.http_code == 416;
+                if !already_done {
+                    if let Err(e) = sink.ensure_file().and_then(|()| sink.flush()) {
+                        let err = PostieError::WriteError(e.to_string());
+                        emit_error(&config, &err, &mut stderr);
+                        emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
+                        return err.exit_code();
+                    }
                 }
             } else {
                 let _ = sink.flush();
@@ -154,8 +288,11 @@ where
             res
         }
         None => {
-            let mut sink = OutputSink::Stdout(&mut stdout);
-            let res = client::execute(&config, &mut sink, &mut stderr);
+            let mut sink = OutputSink::Stdout {
+                writer: &mut stdout,
+                bytes_written: 0,
+            };
+            let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
             let _ = sink.flush();
             res
         }

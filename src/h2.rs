@@ -10,12 +10,12 @@ pub const CLIENT_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 const FRAME_DATA: u8 = 0x0;
 const FRAME_HEADERS: u8 = 0x1;
+const FRAME_RST_STREAM: u8 = 0x3;
 const FRAME_SETTINGS: u8 = 0x4;
 const FRAME_PING: u8 = 0x6;
 const FRAME_GOAWAY: u8 = 0x7;
 const FRAME_WINDOW_UPDATE: u8 = 0x8;
 const FRAME_CONTINUATION: u8 = 0x9;
-const FRAME_RST_STREAM: u8 = 0x3;
 
 const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_ACK: u8 = 0x1;
@@ -30,15 +30,17 @@ const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
+const MAX_DRAIN_BYTES: u64 = 64 * 1024;
 const MAX_FLOW_WINDOW: i64 = 0x7fff_ffff;
 const DEFAULT_FLOW_WINDOW: i64 = 65_535;
 const WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
 
-/// Decoded HTTP/2 response metadata captured before body streaming completes.
+/// Decoded HTTP/2 response metadata captured across HEADERS and optional trailing HEADERS.
 #[derive(Debug, Clone)]
 pub struct H2ResponseHead {
     pub status_code: u16,
     pub headers: Vec<(String, String)>,
+    pub trailers: Vec<(String, String)>,
     pub raw_header_bytes: u64,
 }
 
@@ -49,6 +51,197 @@ impl H2ResponseHead {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+
+    pub fn headers_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers
+            .iter()
+            .filter(move |(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Persistent connection-level HTTP/2 state allowing stream reuse across same-origin redirects
+/// and authentication challenges.
+pub struct H2ConnState {
+    next_stream_id: u32,
+    preface_sent: bool,
+    peer_max_frame_size: usize,
+    peer_initial_window_size: i64,
+    conn_send_window: i64,
+    hpack_dec: hpack::Decoder,
+    unacked_conn_recv: u32,
+    goaway_received: bool,
+    last_stream_clean: bool,
+}
+
+impl Default for H2ConnState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl H2ConnState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_stream_id: 1,
+            preface_sent: false,
+            peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+            peer_initial_window_size: DEFAULT_FLOW_WINDOW,
+            conn_send_window: DEFAULT_FLOW_WINDOW,
+            hpack_dec: hpack::Decoder::default(),
+            unacked_conn_recv: 0,
+            goaway_received: false,
+            last_stream_clean: true,
+        }
+    }
+
+    /// Returns `true` when another request stream can safely be opened on this connection.
+    #[must_use]
+    pub const fn can_reuse(&self) -> bool {
+        !self.goaway_received && self.last_stream_clean && self.next_stream_id < 0x7fff_fff0
+    }
+}
+
+/// Request body source for HTTP/2 exchanges (in-memory slice or streaming `Read`).
+pub enum H2Body<'a> {
+    Empty,
+    Bytes(&'a [u8]),
+    Reader {
+        reader: &'a mut dyn Read,
+        len: Option<u64>,
+    },
+}
+
+struct BodyPump<'a> {
+    source: H2Body<'a>,
+    slice_offset: usize,
+    buf: [u8; DEFAULT_MAX_FRAME_SIZE],
+    buf_pos: usize,
+    buf_end: usize,
+    reader_eof: bool,
+    sent_bytes: u64,
+    total_len: Option<u64>,
+    done: bool,
+}
+
+impl<'a> BodyPump<'a> {
+    fn new(source: H2Body<'a>) -> Self {
+        let (done, total_len) = match &source {
+            H2Body::Empty => (true, Some(0)),
+            H2Body::Bytes(b) => (b.is_empty(), Some(b.len() as u64)),
+            H2Body::Reader { len, .. } => (*len == Some(0), *len),
+        };
+        Self {
+            source,
+            slice_offset: 0,
+            buf: [0u8; DEFAULT_MAX_FRAME_SIZE],
+            buf_pos: 0,
+            buf_end: 0,
+            reader_eof: false,
+            sent_bytes: 0,
+            total_len,
+            done,
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.done
+    }
+
+    fn append_available(
+        &mut self,
+        out_buf: &mut Vec<u8>,
+        stream_id: u32,
+        max_frame_size: usize,
+        conn_window: &mut i64,
+        stream_window: &mut i64,
+    ) -> Result<(), PostieError> {
+        while !self.done {
+            let avail_win = (*conn_window).min(*stream_window);
+            if avail_win <= 0 {
+                break;
+            }
+            let max_send = max_frame_size.min(avail_win as usize);
+
+            match &mut self.source {
+                H2Body::Empty => {
+                    self.done = true;
+                }
+                H2Body::Bytes(bytes) => {
+                    let remaining = bytes.len() - self.slice_offset;
+                    if remaining == 0 {
+                        self.done = true;
+                        break;
+                    }
+                    let chunk = remaining.min(max_send);
+                    let end = self.slice_offset + chunk;
+                    let flags = if end == bytes.len() {
+                        FLAG_END_STREAM
+                    } else {
+                        0
+                    };
+                    append_frame(
+                        out_buf,
+                        FRAME_DATA,
+                        flags,
+                        stream_id,
+                        &bytes[self.slice_offset..end],
+                    );
+                    self.slice_offset = end;
+                    self.sent_bytes += chunk as u64;
+                    *conn_window -= chunk as i64;
+                    *stream_window -= chunk as i64;
+                    if end == bytes.len() {
+                        self.done = true;
+                    }
+                }
+                H2Body::Reader { reader, .. } => {
+                    if self.buf_pos >= self.buf_end && !self.reader_eof {
+                        self.buf_pos = 0;
+                        self.buf_end = 0;
+                        let n = reader.read(&mut self.buf).map_err(|e| {
+                            PostieError::ReadFileError(format!("failed reading upload stream: {e}"))
+                        })?;
+                        if n == 0 {
+                            self.reader_eof = true;
+                        } else {
+                            self.buf_end = n;
+                        }
+                    }
+
+                    if self.buf_pos >= self.buf_end {
+                        // Reader hit EOF after previous DATA frame lacked END_STREAM.
+                        append_frame(out_buf, FRAME_DATA, FLAG_END_STREAM, stream_id, &[]);
+                        self.done = true;
+                        break;
+                    }
+
+                    let buffered = self.buf_end - self.buf_pos;
+                    let chunk = buffered.min(max_send);
+                    let end = self.buf_pos + chunk;
+                    let next_sent = self.sent_bytes + chunk as u64;
+                    let at_known_end = self.total_len.is_some_and(|total| next_sent >= total);
+                    let flags = if at_known_end { FLAG_END_STREAM } else { 0 };
+                    append_frame(
+                        out_buf,
+                        FRAME_DATA,
+                        flags,
+                        stream_id,
+                        &self.buf[self.buf_pos..end],
+                    );
+                    self.buf_pos = end;
+                    self.sent_bytes = next_sent;
+                    *conn_window -= chunk as i64;
+                    *stream_window -= chunk as i64;
+                    if at_known_end {
+                        self.done = true;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -162,11 +355,7 @@ pub enum H2Event<'a> {
     Body(&'a [u8]),
 }
 
-/// Executes a single HTTP/2 request on stream 1 and streams decoded response body bytes.
-///
-/// Calls `on_event(H2Event::Headers(head))` once the final (non-1xx) response headers are
-/// decoded (returning `true` to stream body bytes or `false` to skip), then emits
-/// `H2Event::Body(chunk)` for each decoded DATA payload slice.
+/// Executes a single HTTP/2 request on a fresh connection (stream 1).
 ///
 /// # Errors
 /// Returns [`PostieError::Http2Error`] (exit 16) on framing/GOAWAY errors and
@@ -185,7 +374,7 @@ where
     exchange_with_deadline(stream, headers, body, is_head, None, |_| {}, on_event)
 }
 
-/// Executes an HTTP/2 request on stream 1 while enforcing an optional end-to-end `deadline`.
+/// Executes an HTTP/2 request on a fresh connection while enforcing an optional `deadline`.
 ///
 /// # Errors
 /// Returns [`PostieError::Http2Error`] (exit 16), [`PostieError::Http2StreamError`] (exit 92),
@@ -196,6 +385,44 @@ pub fn exchange_with_deadline<S, T, F>(
     body: Option<&[u8]>,
     is_head: bool,
     deadline: Option<Instant>,
+    set_timeout: T,
+    on_event: F,
+) -> Result<(H2ResponseHead, u64), PostieError>
+where
+    S: Read + Write,
+    T: FnMut(Option<Duration>),
+    F: FnMut(H2Event<'_>) -> Result<bool, PostieError>,
+{
+    let mut state = H2ConnState::new();
+    let h2_body = match body {
+        Some(b) if !b.is_empty() => H2Body::Bytes(b),
+        _ => H2Body::Empty,
+    };
+    exchange_on_conn(
+        stream,
+        &mut state,
+        headers,
+        h2_body,
+        is_head,
+        deadline,
+        set_timeout,
+        on_event,
+    )
+}
+
+/// Executes an HTTP/2 request on a potentially reused [`H2ConnState`] with streaming body upload.
+///
+/// # Errors
+/// Returns [`PostieError::Http2Error`] (exit 16), [`PostieError::Http2StreamError`] (exit 92),
+/// [`PostieError::ReadFileError`] (exit 26), or [`PostieError::OperationTimedOut`] (exit 28).
+#[allow(clippy::too_many_arguments)]
+pub fn exchange_on_conn<S, T, F>(
+    stream: &mut S,
+    conn: &mut H2ConnState,
+    headers: &[(&str, &str)],
+    body: H2Body<'_>,
+    is_head: bool,
+    deadline: Option<Instant>,
     mut set_timeout: T,
     mut on_event: F,
 ) -> Result<(H2ResponseHead, u64), PostieError>
@@ -204,32 +431,34 @@ where
     T: FnMut(Option<Duration>),
     F: FnMut(H2Event<'_>) -> Result<bool, PostieError>,
 {
-    let mut peer_max_frame_size = DEFAULT_MAX_FRAME_SIZE;
-    let mut peer_initial_window_size = DEFAULT_FLOW_WINDOW;
-    let mut conn_send_window = DEFAULT_FLOW_WINDOW;
-    let mut stream_send_window = DEFAULT_FLOW_WINDOW;
-    let mut hpack_dec = hpack::Decoder::default();
-    let mut unacked_conn_recv = 0u32;
+    let stream_id = conn.next_stream_id;
+    conn.next_stream_id = conn.next_stream_id.saturating_add(2);
+    conn.last_stream_clean = false;
+
+    let mut stream_send_window = conn.peer_initial_window_size;
     let mut unacked_stream_recv = 0u32;
+    let mut pump = BodyPump::new(body);
+    let has_body = !pump.is_empty();
 
-    // 1. Coalesce client preface + initial SETTINGS + HEADERS (+ initial DATA) into one write
-    // so TCP/TLS sends a single record instead of 5+ small writes.
+    // 1. Coalesce preface + initial SETTINGS (first request only) + HEADERS (+ initial DATA).
     let mut out_buf = Vec::with_capacity(512);
-    out_buf.extend_from_slice(CLIENT_PREFACE);
-    let mut settings_payload = [0u8; 18];
-    settings_payload[0..2].copy_from_slice(&SETTINGS_ENABLE_PUSH.to_be_bytes());
-    settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
-    settings_payload[6..8].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
-    settings_payload[8..12].copy_from_slice(&65_535u32.to_be_bytes());
-    settings_payload[12..14].copy_from_slice(&SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes());
-    settings_payload[14..18].copy_from_slice(&(MAX_HEADER_BLOCK_BYTES as u32).to_be_bytes());
-    append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
+    if !conn.preface_sent {
+        out_buf.extend_from_slice(CLIENT_PREFACE);
+        let mut settings_payload = [0u8; 18];
+        settings_payload[0..2].copy_from_slice(&SETTINGS_ENABLE_PUSH.to_be_bytes());
+        settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
+        settings_payload[6..8].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
+        settings_payload[8..12].copy_from_slice(&65_535u32.to_be_bytes());
+        settings_payload[12..14].copy_from_slice(&SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes());
+        settings_payload[14..18].copy_from_slice(&(MAX_HEADER_BLOCK_BYTES as u32).to_be_bytes());
+        append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
+        conn.preface_sent = true;
+    }
 
-    // 2. Encode request HEADERS (+ CONTINUATION if exceeding frame limit).
+    // 2. Encode request HEADERS (+ CONTINUATION if exceeding peer max frame size).
     let mut hpack_buf = Vec::with_capacity(256);
     hpack::encode_request_headers(&mut hpack_buf, headers);
-    let has_body = body.is_some_and(|b| !b.is_empty());
-    let first_chunk = hpack_buf.len().min(peer_max_frame_size);
+    let first_chunk = hpack_buf.len().min(conn.peer_max_frame_size);
     let mut hdr_flags = if !has_body { FLAG_END_STREAM } else { 0 };
     if first_chunk == hpack_buf.len() {
         hdr_flags |= FLAG_END_HEADERS;
@@ -238,12 +467,12 @@ where
         &mut out_buf,
         FRAME_HEADERS,
         hdr_flags,
-        1,
+        stream_id,
         &hpack_buf[..first_chunk],
     );
     let mut h_off = first_chunk;
     while h_off < hpack_buf.len() {
-        let end = (h_off + peer_max_frame_size).min(hpack_buf.len());
+        let end = (h_off + conn.peer_max_frame_size).min(hpack_buf.len());
         let cont_flags = if end == hpack_buf.len() {
             FLAG_END_HEADERS
         } else {
@@ -253,54 +482,41 @@ where
             &mut out_buf,
             FRAME_CONTINUATION,
             cont_flags,
-            1,
+            stream_id,
             &hpack_buf[h_off..end],
         );
         h_off = end;
     }
 
-    // 3. Append initial request DATA frames if body fits in flow-control window.
-    let mut pending_body = body.unwrap_or(&[]);
-    let mut body_offset = 0usize;
-    let mut body_done = !has_body;
+    // 3. Append initial request DATA frames fitting in flow-control windows.
+    if has_body {
+        pump.append_available(
+            &mut out_buf,
+            stream_id,
+            conn.peer_max_frame_size,
+            &mut conn.conn_send_window,
+            &mut stream_send_window,
+        )?;
+    }
+
+    apply_deadline(deadline, &mut set_timeout)?;
+    write_all_mapped(stream, &out_buf)?;
+    let _ = stream.flush();
+
     let mut payload_buf = Vec::with_capacity(DEFAULT_MAX_FRAME_SIZE);
     let mut header_block = Vec::new();
     let mut awaiting_continuation = false;
     let mut header_end_stream = false;
     let mut final_head: Option<H2ResponseHead> = None;
     let mut write_body = false;
+    let mut draining_skip = false;
+    let mut drained_bytes = 0u64;
     let mut body_bytes = 0u64;
+    let mut stream_ended = false;
 
-    if !body_done {
-        append_available_data(
-            &mut out_buf,
-            pending_body,
-            &mut body_offset,
-            &mut body_done,
-            peer_max_frame_size,
-            &mut conn_send_window,
-            &mut stream_send_window,
-        );
-    }
-    if let Some(dl) = deadline {
-        let rem = dl
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
-        set_timeout(Some(rem));
-    }
-    write_all_mapped(stream, &out_buf)?;
-    let _ = stream.flush();
-
-    // 4. Receive frames until stream 1 finishes with END_STREAM.
+    // 4. Receive frames until the active stream ends cleanly with END_STREAM.
     loop {
-        if let Some(dl) = deadline {
-            let rem = dl
-                .checked_duration_since(Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
-            set_timeout(Some(rem));
-        }
+        apply_deadline(deadline, &mut set_timeout)?;
         let fh = read_frame_header(stream)?;
         // Enforce advertised SETTINGS_MAX_FRAME_SIZE (16 KiB) per RFC 9113 §4.2.
         if fh.length > DEFAULT_MAX_FRAME_SIZE {
@@ -313,9 +529,11 @@ where
             read_exact_mapped(stream, &mut payload_buf)?;
         }
 
-        if awaiting_continuation && !(fh.frame_type == FRAME_CONTINUATION && fh.stream_id == 1) {
+        if awaiting_continuation
+            && !(fh.frame_type == FRAME_CONTINUATION && fh.stream_id == stream_id)
+        {
             return Err(PostieError::Http2Error(
-                "expected CONTINUATION frame on stream 1".into(),
+                "expected CONTINUATION frame on active stream".into(),
             ));
         }
 
@@ -347,7 +565,7 @@ where
                                         "invalid SETTINGS_MAX_FRAME_SIZE".into(),
                                     ));
                                 }
-                                peer_max_frame_size = val as usize;
+                                conn.peer_max_frame_size = val as usize;
                             }
                             SETTINGS_INITIAL_WINDOW_SIZE => {
                                 if val > 0x7fff_ffff {
@@ -356,8 +574,8 @@ where
                                     ));
                                 }
                                 // RFC 9113 §6.9.2: apply delta relative to previous initial window
-                                let delta = i64::from(val) - peer_initial_window_size;
-                                peer_initial_window_size = i64::from(val);
+                                let delta = i64::from(val) - conn.peer_initial_window_size;
+                                conn.peer_initial_window_size = i64::from(val);
                                 let next_win = stream_send_window + delta;
                                 if next_win > MAX_FLOW_WINDOW {
                                     return Err(PostieError::Http2Error(
@@ -373,14 +591,13 @@ where
                         }
                     }
                     write_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
-                    if window_grew && !body_done {
-                        send_available_data(
+                    if window_grew && !pump.done {
+                        send_pump_data(
                             stream,
-                            pending_body,
-                            &mut body_offset,
-                            &mut body_done,
-                            peer_max_frame_size,
-                            &mut conn_send_window,
+                            &mut pump,
+                            stream_id,
+                            conn.peer_max_frame_size,
+                            &mut conn.conn_send_window,
                             &mut stream_send_window,
                         )?;
                     }
@@ -414,14 +631,14 @@ where
                     ));
                 }
                 if fh.stream_id == 0 {
-                    let next = conn_send_window + i64::from(inc);
+                    let next = conn.conn_send_window + i64::from(inc);
                     if next > MAX_FLOW_WINDOW {
                         return Err(PostieError::Http2Error(
                             "connection flow-control window overflow".into(),
                         ));
                     }
-                    conn_send_window = next;
-                } else if fh.stream_id == 1 {
+                    conn.conn_send_window = next;
+                } else if fh.stream_id == stream_id {
                     let next = stream_send_window + i64::from(inc);
                     if next > MAX_FLOW_WINDOW {
                         return Err(PostieError::Http2Error(
@@ -430,14 +647,13 @@ where
                     }
                     stream_send_window = next;
                 }
-                if !body_done {
-                    send_available_data(
+                if !pump.done {
+                    send_pump_data(
                         stream,
-                        pending_body,
-                        &mut body_offset,
-                        &mut body_done,
-                        peer_max_frame_size,
-                        &mut conn_send_window,
+                        &mut pump,
+                        stream_id,
+                        conn.peer_max_frame_size,
+                        &mut conn.conn_send_window,
                         &mut stream_send_window,
                     )?;
                     let _ = stream.flush();
@@ -459,18 +675,24 @@ where
                     payload_buf[6],
                     payload_buf[7],
                 ]);
-                if last_stream < 1 || err_code != 0 {
+                conn.goaway_received = true;
+                if last_stream < stream_id || err_code != 0 {
                     return Err(PostieError::Http2Error(format!(
                         "received GOAWAY last_stream={last_stream} error={err_code}"
                     )));
                 }
-                // Graceful GOAWAY with last_stream >= 1: continue reading stream 1 until END_STREAM.
             }
             FRAME_RST_STREAM => {
+                // RFC 9113 §6.4: RST_STREAM on stream 0 is a connection PROTOCOL_ERROR.
+                if fh.stream_id == 0 {
+                    return Err(PostieError::Http2Error(
+                        "RST_STREAM on stream 0 (PROTOCOL_ERROR)".into(),
+                    ));
+                }
                 if fh.length != 4 {
                     return Err(PostieError::Http2Error("invalid RST_STREAM length".into()));
                 }
-                if fh.stream_id == 1 {
+                if fh.stream_id == stream_id {
                     let err_code = u32::from_be_bytes([
                         payload_buf[0],
                         payload_buf[1],
@@ -478,197 +700,234 @@ where
                         payload_buf[3],
                     ]);
                     return Err(PostieError::Http2StreamError(format!(
-                        "stream 1 reset (error code {err_code})"
+                        "stream {stream_id} reset (error code {err_code})"
                     )));
                 }
             }
-            FRAME_HEADERS if fh.stream_id == 1 => {
-                let slice = strip_padding_and_priority(&payload_buf, fh.flags)?;
-                if slice.len() > MAX_HEADER_BLOCK_BYTES {
+            FRAME_HEADERS => {
+                // RFC 9113 §6.2: HEADERS on stream 0 is a connection PROTOCOL_ERROR.
+                if fh.stream_id == 0 {
                     return Err(PostieError::Http2Error(
-                        "HEADERS block exceeds 64 KiB cap".into(),
+                        "HEADERS on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
-                header_block.clear();
-                header_block.extend_from_slice(slice);
-                header_end_stream = fh.flags & FLAG_END_STREAM != 0;
-                if fh.flags & FLAG_END_HEADERS != 0 {
-                    if final_head.is_some() {
-                        // RFC 9113 §8.1: trailing HEADERS must carry END_STREAM and no :status.
-                        let _ = hpack_dec.decode_block(&header_block)?;
-                        if !header_end_stream {
-                            return Err(PostieError::Http2Error(
-                                "trailing HEADERS missing END_STREAM".into(),
-                            ));
+                if fh.stream_id == stream_id {
+                    let slice = strip_padding_and_priority(&payload_buf, fh.flags)?;
+                    if slice.len() > MAX_HEADER_BLOCK_BYTES {
+                        return Err(PostieError::Http2Error(
+                            "HEADERS block exceeds 64 KiB cap".into(),
+                        ));
+                    }
+                    header_block.clear();
+                    header_block.extend_from_slice(slice);
+                    header_end_stream = fh.flags & FLAG_END_STREAM != 0;
+                    if fh.flags & FLAG_END_HEADERS != 0 {
+                        if let Some(head) = final_head.as_mut() {
+                            let trailers =
+                                decode_trailer_block(&mut conn.hpack_dec, &header_block)?;
+                            if !header_end_stream {
+                                return Err(PostieError::Http2Error(
+                                    "trailing HEADERS missing END_STREAM".into(),
+                                ));
+                            }
+                            if !draining_skip {
+                                for (k, v) in &trailers {
+                                    head.raw_header_bytes += (k.len() + v.len() + 4) as u64;
+                                }
+                                head.trailers = trailers;
+                            }
+                            stream_ended = true;
+                            break;
                         }
-                        break;
-                    }
-                    let done = process_header_block(
-                        &mut hpack_dec,
-                        &header_block,
-                        header_end_stream,
-                        is_head,
-                        &mut on_event,
-                        &mut final_head,
-                        &mut write_body,
-                    )?;
-                    if done {
-                        break;
-                    }
-                } else {
-                    awaiting_continuation = true;
-                }
-            }
-            FRAME_CONTINUATION if fh.stream_id == 1 => {
-                if !awaiting_continuation {
-                    return Err(PostieError::Http2Error(
-                        "unsolicited CONTINUATION frame".into(),
-                    ));
-                }
-                if header_block.len().saturating_add(payload_buf.len()) > MAX_HEADER_BLOCK_BYTES {
-                    return Err(PostieError::Http2Error(
-                        "CONTINUATION header block exceeds 64 KiB cap".into(),
-                    ));
-                }
-                header_block.extend_from_slice(&payload_buf);
-                if fh.flags & FLAG_END_HEADERS != 0 {
-                    awaiting_continuation = false;
-                    if final_head.is_some() {
-                        let _ = hpack_dec.decode_block(&header_block)?;
-                        if !header_end_stream {
-                            return Err(PostieError::Http2Error(
-                                "trailing HEADERS missing END_STREAM".into(),
-                            ));
+                        let (done, wants_body) = process_header_block(
+                            &mut conn.hpack_dec,
+                            &header_block,
+                            header_end_stream,
+                            is_head,
+                            &mut on_event,
+                            &mut final_head,
+                        )?;
+                        if done {
+                            stream_ended = header_end_stream;
+                            // If the caller skipped a normal/redirect/challenge body (e.g. 302/401),
+                            // drain up to 64 KiB until END_STREAM to preserve connection reuse.
+                            if !header_end_stream && !wants_body && !is_head {
+                                draining_skip = true;
+                                write_body = false;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            write_body = wants_body;
                         }
-                        break;
-                    }
-                    // RFC 9113 §6.10: END_STREAM is only carried on HEADERS, never CONTINUATION.
-                    let done = process_header_block(
-                        &mut hpack_dec,
-                        &header_block,
-                        header_end_stream,
-                        is_head,
-                        &mut on_event,
-                        &mut final_head,
-                        &mut write_body,
-                    )?;
-                    if done {
-                        break;
+                    } else {
+                        awaiting_continuation = true;
                     }
                 }
             }
-            FRAME_DATA if fh.stream_id == 1 => {
-                if final_head.is_none() {
+            FRAME_CONTINUATION => {
+                // RFC 9113 §6.10: CONTINUATION on stream 0 is a connection PROTOCOL_ERROR.
+                if fh.stream_id == 0 {
                     return Err(PostieError::Http2Error(
-                        "DATA received before HEADERS".into(),
+                        "CONTINUATION on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
-                let data_slice = strip_padding(&payload_buf, fh.flags)?;
-                if write_body && !data_slice.is_empty() {
-                    let _ = on_event(H2Event::Body(data_slice))?;
-                    body_bytes += data_slice.len() as u64;
+                if fh.stream_id == stream_id {
+                    if !awaiting_continuation {
+                        return Err(PostieError::Http2Error(
+                            "unsolicited CONTINUATION frame".into(),
+                        ));
+                    }
+                    if header_block.len().saturating_add(payload_buf.len()) > MAX_HEADER_BLOCK_BYTES
+                    {
+                        return Err(PostieError::Http2Error(
+                            "CONTINUATION header block exceeds 64 KiB cap".into(),
+                        ));
+                    }
+                    header_block.extend_from_slice(&payload_buf);
+                    if fh.flags & FLAG_END_HEADERS != 0 {
+                        awaiting_continuation = false;
+                        if let Some(head) = final_head.as_mut() {
+                            let trailers =
+                                decode_trailer_block(&mut conn.hpack_dec, &header_block)?;
+                            if !header_end_stream {
+                                return Err(PostieError::Http2Error(
+                                    "trailing HEADERS missing END_STREAM".into(),
+                                ));
+                            }
+                            if !draining_skip {
+                                for (k, v) in &trailers {
+                                    head.raw_header_bytes += (k.len() + v.len() + 4) as u64;
+                                }
+                                head.trailers = trailers;
+                            }
+                            stream_ended = true;
+                            break;
+                        }
+                        let (done, wants_body) = process_header_block(
+                            &mut conn.hpack_dec,
+                            &header_block,
+                            header_end_stream,
+                            is_head,
+                            &mut on_event,
+                            &mut final_head,
+                        )?;
+                        if done {
+                            stream_ended = header_end_stream;
+                            if !header_end_stream && !wants_body && !is_head {
+                                draining_skip = true;
+                                write_body = false;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            write_body = wants_body;
+                        }
+                    }
                 }
+            }
+            FRAME_DATA => {
+                // RFC 9113 §6.1: DATA on stream 0 is a connection PROTOCOL_ERROR.
+                if fh.stream_id == 0 {
+                    return Err(PostieError::Http2Error(
+                        "DATA on stream 0 (PROTOCOL_ERROR)".into(),
+                    ));
+                }
+                if fh.stream_id == stream_id {
+                    if final_head.is_none() {
+                        return Err(PostieError::Http2Error(
+                            "DATA received before HEADERS".into(),
+                        ));
+                    }
+                    let data_slice = strip_padding(&payload_buf, fh.flags)?;
+                    if draining_skip {
+                        drained_bytes += data_slice.len() as u64;
+                        if drained_bytes > MAX_DRAIN_BYTES {
+                            break;
+                        }
+                    } else if write_body && !data_slice.is_empty() {
+                        let _ = on_event(H2Event::Body(data_slice))?;
+                        body_bytes += data_slice.len() as u64;
+                    }
 
-                // RFC 9113 §6.9: flow control counts full frame payload length including padding.
-                let flow_len = fh.length as u32;
-                unacked_conn_recv = unacked_conn_recv.saturating_add(flow_len);
-                unacked_stream_recv = unacked_stream_recv.saturating_add(flow_len);
+                    // RFC 9113 §6.9: flow control counts full frame payload length including padding.
+                    let flow_len = fh.length as u32;
+                    conn.unacked_conn_recv = conn.unacked_conn_recv.saturating_add(flow_len);
+                    unacked_stream_recv = unacked_stream_recv.saturating_add(flow_len);
 
-                if fh.flags & FLAG_END_STREAM != 0 {
-                    break;
-                }
+                    if fh.flags & FLAG_END_STREAM != 0 {
+                        stream_ended = true;
+                        break;
+                    }
 
-                // Coalesce stream 0 and stream 1 WINDOW_UPDATEs into one write; ignore write errors
-                // if the peer already sent END_STREAM and closed its read half.
-                let mut wu_buf = Vec::with_capacity(26);
-                if unacked_conn_recv >= WINDOW_UPDATE_THRESHOLD {
-                    append_frame(
-                        &mut wu_buf,
-                        FRAME_WINDOW_UPDATE,
-                        0,
-                        0,
-                        &unacked_conn_recv.to_be_bytes(),
-                    );
-                    unacked_conn_recv = 0;
-                }
-                if unacked_stream_recv >= WINDOW_UPDATE_THRESHOLD {
-                    append_frame(
-                        &mut wu_buf,
-                        FRAME_WINDOW_UPDATE,
-                        0,
-                        1,
-                        &unacked_stream_recv.to_be_bytes(),
-                    );
-                    unacked_stream_recv = 0;
-                }
-                if !wu_buf.is_empty() {
-                    let _ = write_all_mapped(stream, &wu_buf);
-                    let _ = stream.flush();
+                    let mut wu_buf = Vec::with_capacity(26);
+                    if conn.unacked_conn_recv >= WINDOW_UPDATE_THRESHOLD {
+                        append_frame(
+                            &mut wu_buf,
+                            FRAME_WINDOW_UPDATE,
+                            0,
+                            0,
+                            &conn.unacked_conn_recv.to_be_bytes(),
+                        );
+                        conn.unacked_conn_recv = 0;
+                    }
+                    if unacked_stream_recv >= WINDOW_UPDATE_THRESHOLD {
+                        append_frame(
+                            &mut wu_buf,
+                            FRAME_WINDOW_UPDATE,
+                            0,
+                            stream_id,
+                            &unacked_stream_recv.to_be_bytes(),
+                        );
+                        unacked_stream_recv = 0;
+                    }
+                    if !wu_buf.is_empty() {
+                        let _ = write_all_mapped(stream, &wu_buf);
+                        let _ = stream.flush();
+                    }
                 }
             }
             _ => {
-                // Ignore unknown frames / other stream IDs per RFC 9113 §4.1.
+                // Ignore unknown frame types per RFC 9113 §4.1.
             }
         }
     }
 
     let head = final_head.ok_or(PostieError::GotNothing)?;
-    pending_body = &[];
-    let _ = pending_body;
+    conn.last_stream_clean = stream_ended && pump.done && !conn.goaway_received;
     Ok((head, body_bytes))
 }
 
-fn append_available_data(
-    out_buf: &mut Vec<u8>,
-    body: &[u8],
-    offset: &mut usize,
-    done: &mut bool,
-    max_frame_size: usize,
-    conn_window: &mut i64,
-    stream_window: &mut i64,
-) {
-    while *offset < body.len() {
-        let avail_win = (*conn_window).min(*stream_window);
-        if avail_win <= 0 {
-            break;
-        }
-        let remaining = body.len() - *offset;
-        let chunk = remaining.min(max_frame_size).min(avail_win as usize);
-        let end = *offset + chunk;
-        let flags = if end == body.len() {
-            FLAG_END_STREAM
-        } else {
-            0
-        };
-        append_frame(out_buf, FRAME_DATA, flags, 1, &body[*offset..end]);
-        *offset = end;
-        *conn_window -= chunk as i64;
-        *stream_window -= chunk as i64;
-        if end == body.len() {
-            *done = true;
-        }
+fn apply_deadline<T: FnMut(Option<Duration>)>(
+    deadline: Option<Instant>,
+    set_timeout: &mut T,
+) -> Result<(), PostieError> {
+    if let Some(dl) = deadline {
+        let rem = dl
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
+        set_timeout(Some(rem));
     }
+    Ok(())
 }
 
-fn send_available_data<S: Write>(
+fn send_pump_data<S: Write>(
     stream: &mut S,
-    body: &[u8],
-    offset: &mut usize,
-    done: &mut bool,
+    pump: &mut BodyPump<'_>,
+    stream_id: u32,
     max_frame_size: usize,
     conn_window: &mut i64,
     stream_window: &mut i64,
 ) -> Result<(), PostieError> {
     let mut out_buf = Vec::new();
-    append_available_data(
+    pump.append_available(
         &mut out_buf,
-        body,
-        offset,
-        done,
+        stream_id,
         max_frame_size,
         conn_window,
         stream_window,
-    );
+    )?;
     if !out_buf.is_empty() {
         write_all_mapped(stream, &out_buf)?;
     }
@@ -706,6 +965,37 @@ fn strip_padding_and_priority(payload: &[u8], flags: u8) -> Result<&[u8], Postie
     Ok(slice)
 }
 
+fn decode_trailer_block(
+    dec: &mut hpack::Decoder,
+    block: &[u8],
+) -> Result<Vec<(String, String)>, PostieError> {
+    let pairs = dec.decode_block(block)?;
+    let mut trailers = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        let name = String::from_utf8(k)
+            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK trailer name".into()))?;
+        let val = String::from_utf8(v)
+            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK trailer value".into()))?;
+        // RFC 9113 §8.1: trailing HEADERS MUST NOT include pseudo-headers.
+        if name.starts_with(':') {
+            return Err(PostieError::Http2Error(format!(
+                "pseudo-header {name} forbidden in trailing HEADERS (PROTOCOL_ERROR)"
+            )));
+        }
+        if name
+            .bytes()
+            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_uppercase())
+            || val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        {
+            return Err(PostieError::Http2Error(
+                "invalid control char or uppercase byte in HTTP/2 trailer".into(),
+            ));
+        }
+        trailers.push((name, val));
+    }
+    Ok(trailers)
+}
+
 fn process_header_block<F>(
     dec: &mut hpack::Decoder,
     block: &[u8],
@@ -713,8 +1003,7 @@ fn process_header_block<F>(
     is_head: bool,
     on_event: &mut F,
     final_head: &mut Option<H2ResponseHead>,
-    write_body: &mut bool,
-) -> Result<bool, PostieError>
+) -> Result<(bool, bool), PostieError>
 where
     F: FnMut(H2Event<'_>) -> Result<bool, PostieError>,
 {
@@ -762,15 +1051,17 @@ where
     }
     // Skip 1xx informational responses (e.g., 100 Continue, 103 Early Hints).
     if (100..=199).contains(&status_code) {
-        return Ok(false);
+        return Ok((false, false));
     }
 
     let head = H2ResponseHead {
         status_code,
         headers,
+        trailers: Vec::new(),
         raw_header_bytes: raw_bytes,
     };
-    *write_body = on_event(H2Event::Headers(&head))?;
+    let wants_body = on_event(H2Event::Headers(&head))?;
     *final_head = Some(head);
-    Ok(end_stream || is_head || status_code == 204 || status_code == 304 || !*write_body)
+    let done = end_stream || is_head || status_code == 204 || status_code == 304 || !wants_body;
+    Ok((done, wants_body))
 }

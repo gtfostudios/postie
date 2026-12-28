@@ -25,6 +25,8 @@ pub struct TransferStats {
     pub time_pretransfer: Duration,
     pub time_starttransfer: Duration,
     pub time_total: Duration,
+    pub trailers: Vec<(String, String)>,
+    pub retry_after: Option<Duration>,
 }
 
 impl TransferStats {

@@ -54,6 +54,13 @@ pub enum FormValue {
     },
 }
 
+/// Resume specification parsed from `-C` / `--continue-at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinueAt {
+    Auto,
+    Offset(u64),
+}
+
 /// Parsed CLI configuration for a transfer.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -81,12 +88,22 @@ pub struct Config {
     pub dump_header: Option<String>,
     pub write_out: Option<String>,
     pub user: Option<String>,
+    pub digest_auth: bool,
+    pub netrc: bool,
+    pub netrc_file: Option<String>,
     pub cookie: Option<String>,
     pub cookie_jar: Option<String>,
     pub range: Option<String>,
+    pub continue_at: Option<ContinueAt>,
     pub compressed: bool,
+    pub dictionary: Option<String>,
+    pub proxy: Option<String>,
+    pub proxy_user: Option<String>,
+    pub noproxy: Option<String>,
     pub insecure: bool,
     pub cacert: Option<String>,
+    pub cert: Option<String>,
+    pub key: Option<String>,
     pub resolves: Vec<ResolveEntry>,
     pub http_version: HttpVersionPref,
     pub ip_version: IpVersion,
@@ -126,12 +143,22 @@ impl Default for Config {
             dump_header: None,
             write_out: None,
             user: None,
+            digest_auth: false,
+            netrc: false,
+            netrc_file: None,
             cookie: None,
             cookie_jar: None,
             range: None,
+            continue_at: None,
             compressed: false,
+            dictionary: None,
+            proxy: None,
+            proxy_user: None,
+            noproxy: None,
             insecure: false,
             cacert: None,
+            cert: None,
+            key: None,
             resolves: Vec::new(),
             http_version: HttpVersionPref::Default,
             ip_version: IpVersion::Any,
@@ -166,6 +193,9 @@ pub fn help_text() -> String {
            -A, --user-agent <name>       Set User-Agent header\n\
            -e, --referer <url>           Set Referer header\n\
            -u, --user <user:pass>        Basic authentication\n\
+               --digest                  Use HTTP Digest authentication (SHA-256 / MD5)\n\
+           -n, --netrc                   Read credentials from ~/.netrc\n\
+               --netrc-file <file>       Specify alternate netrc file\n\
            -d, --data <data>             HTTP POST data (@file or @- for stdin)\n\
                --data-raw <data>         POST data without @file expansion\n\
                --data-binary <data>      POST binary data without stripping newlines\n\
@@ -173,21 +203,28 @@ pub fn help_text() -> String {
                --json <data>             POST JSON with Content-Type & Accept headers\n\
            -G, --get                     Put -d data into URL query string\n\
            -F, --form <name=content>     Multipart form data (use @file[;type=...])\n\
-           -T, --upload-file <file>      PUT local file\n\
+           -T, --upload-file <file>      PUT local file (streaming on HTTP/1.x & H2)\n\
            -o, --output <file>           Write body to file (/dev/null discards)\n\
            -O, --remote-name             Write body using URL basename\n\
-           -D, --dump-header <file>      Write response headers to file (or -)\n\
+           -C, --continue-at <offset|->  Resume download at byte offset or file size\n\
+           -D, --dump-header <file>      Write response headers/trailers to file (or -)\n\
            -w, --write-out <fmt|@file>   Print transfer stats after transfer\n\
            -b, --cookie <str|file>       Send cookie string or Netscape jar\n\
            -c, --cookie-jar <file>       Save cookies in Netscape format\n\
            -r, --range <range>           Request byte range\n\
-               --compressed              Request and decode gzip/deflate\n\
+               --compressed              Request/decode gzip, deflate, br, zstd\n\
+               --dictionary <file>       RFC 9842 shared dictionary for dcb/dcz\n\
+           -x, --proxy <url>             Use HTTP/HTTPS/SOCKS5/SOCKS5H proxy\n\
+               --proxy-user <user:pass>  Proxy Basic/SOCKS5 credentials\n\
+               --noproxy <list>          Comma-separated hosts/CIDRs bypassing proxy\n\
                --resolve <h:p:addr,...>  Pin DNS resolution (supports * and [::1])\n\
                --http1.0 / --http1.1     Force HTTP/1.0 or HTTP/1.1\n\
                --http2                   Prefer HTTP/2 (ALPN h2)\n\
                --http2-prior-knowledge   Use cleartext HTTP/2 (h2c) directly\n\
            -k, --insecure                Skip TLS certificate verification\n\
                --cacert <file>           PEM CA bundle for TLS verification\n\
+               --cert <file>             Client TLS certificate (PEM)\n\
+               --key <file>              Client TLS private key (PEM)\n\
            -4, --ipv4 / -6, --ipv6       Force IPv4 or IPv6\n\
                --connect-timeout <sec>   Connect timeout\n\
            -m, --max-time <sec>          Maximum total transfer time\n\
@@ -299,7 +336,22 @@ where
         "get" => cfg.use_get = true,
         "remote-name" => cfg.remote_name = true,
         "compressed" => cfg.compressed = true,
+        "dictionary" => cfg.dictionary = Some(take_val(name, iter)?),
+        "digest" => cfg.digest_auth = true,
+        "netrc" => cfg.netrc = true,
+        "netrc-file" => {
+            cfg.netrc = true;
+            cfg.netrc_file = Some(take_val(name, iter)?);
+        }
+        "proxy" => cfg.proxy = Some(take_val(name, iter)?),
+        "proxy-user" => cfg.proxy_user = Some(take_val(name, iter)?),
+        "noproxy" => cfg.noproxy = Some(take_val(name, iter)?),
+        "continue-at" => {
+            cfg.continue_at = Some(parse_continue_at(&take_val(name, iter)?)?);
+        }
         "insecure" => cfg.insecure = true,
+        "cert" => cfg.cert = Some(take_val(name, iter)?),
+        "key" => cfg.key = Some(take_val(name, iter)?),
         "stat" => cfg.stat_mode = true,
         "http1.0" => cfg.http_version = HttpVersionPref::Http10,
         "http1.1" => cfg.http_version = HttpVersionPref::Http11,
@@ -494,6 +546,20 @@ where
                 cfg.user = Some(v);
                 used
             }
+            'n' => {
+                cfg.netrc = true;
+                false
+            }
+            'x' => {
+                let (v, used) = take_val(ch, iter)?;
+                cfg.proxy = Some(v);
+                used
+            }
+            'C' => {
+                let (v, used) = take_val(ch, iter)?;
+                cfg.continue_at = Some(parse_continue_at(&v)?);
+                used
+            }
             'b' => {
                 let (v, used) = take_val(ch, iter)?;
                 cfg.cookie = Some(v);
@@ -683,6 +749,17 @@ fn parse_resolve(raw: &str) -> Result<ResolveEntry, PostieError> {
         port,
         addrs,
     })
+}
+
+fn parse_continue_at(raw: &str) -> Result<ContinueAt, PostieError> {
+    if raw == "-" {
+        Ok(ContinueAt::Auto)
+    } else {
+        let offset = raw
+            .parse::<u64>()
+            .map_err(|_| PostieError::Cli(format!("option --continue-at: invalid offset {raw}")))?;
+        Ok(ContinueAt::Offset(offset))
+    }
 }
 
 fn parse_timeout(flag: &str, raw: &str) -> Result<Duration, PostieError> {

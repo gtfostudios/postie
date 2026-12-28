@@ -1,16 +1,23 @@
 # Roadmap
 
+## Completed in 0.2.0 (unreleased)
+
+- `sqwsh::http` codec integration for `gzip`, `deflate` (with raw RFC 1951 fallback), `br`, `zstd` (RFC 8878), stacked `Content-Encoding` chains, and RFC 9842 `dcz`/`dcb` shared dictionaries (`--dictionary`) with bomb limits.
+- HTTP/2 RFC 9113 strictness (`PROTOCOL_ERROR` on stream-0 `RST_STREAM`/`HEADERS`/`CONTINUATION`/`DATA` and pseudo-headers in trailing `HEADERS`), trailer capture/surfacing (HTTP/1.1 & HTTP/2), same-origin H2 connection reuse, and streaming `-T` uploads.
+- Shared per-invocation `Arc<ClientConfig>` for TLS session ticket resumption across redirects and retries, plus mTLS client certs (`--cert` / `--key`).
+- Happy Eyeballs v2 (RFC 8305) IPv6/IPv4 interleaving and 250 ms staggered connection racing.
+- Proxy support (`-x`/`--proxy`, `--proxy-user`, `--noproxy`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`), HTTP `CONNECT` tunneling (over HTTP and HTTPS proxies), and SOCKS5/SOCKS5H (RFC 1928/1929).
+- `Retry-After` (delta-seconds & HTTP-date) with safe mid-body rewind/stdout protection, `-C -` auto-resume, RFC 6265bis cookies (`SameSite`, `__Host-`, `__Secure-`), HTTP Digest auth (`--digest`, SHA-256 & MD5), and `.netrc` (`-n` / `--netrc-file`).
+
 ## Planned
 
-- Optional `brotli` and `zstd` response decoding for `--compressed` (likely behind Cargo features to keep default binary size small).
-- HTTP/2 streaming file upload for `-T <path>` (currently buffered in memory on H2 while HTTP/1.x streams in 16 KiB chunks).
-- `--http-proxy` / `HTTPS_PROXY` support (`CONNECT` tunneling).
 - Optional post-quantum TLS provider feature flag (`aws-lc-rs`) for users who prefer ML-KEM hybrid key exchange over minimum binary size.
 - Prebuilt multi-arch Linux `.deb` and `.rpm` release artifacts.
+- `Proxy-Authenticate: Digest` support and `--retry-connrefused` / `--retry-all-errors` flags.
 
 ## Intentionally Out of Scope
 
 - Non-HTTP protocols (FTP, SFTP, SCP, SMTP, IMAP, LDAP, RTMP, Gopher).
 - HTTP/3 (QUIC) until a lean synchronous option makes sense without pulling an async runtime.
-- Complex legacy auth schemes (NTLM, Negotiate/Kerberos, Digest) and curl `.curlrc` / `-K` config scripting.
+- Legacy enterprise auth schemes (NTLM, Negotiate/Kerberos) and curl `.curlrc` / `-K` config scripting.
 - Parallel transfer orchestration (`-Z`) and URL glob expansion.
