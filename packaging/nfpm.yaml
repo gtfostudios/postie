@@ -1,0 +1,16 @@
+name: "postie"
+arch: "${PKG_ARCH}"
+platform: "linux"
+version: "${PKG_VERSION}"
+section: "net"
+priority: "optional"
+maintainer: "GTFO Studios <packages@gtfostudios.com>"
+description: "Clean-room, synchronous Rust HTTP/1.1, HTTP/2, and TLS CLI with built-in transfer timing timeline"
+homepage: "https://github.com/gtfostudios/postie"
+license: "MIT OR Apache-2.0"
+
+contents:
+  - src: "${PKG_BIN_PATH}"
+    dst: "/usr/bin/postie"
+    file_info:
+      mode: 0755

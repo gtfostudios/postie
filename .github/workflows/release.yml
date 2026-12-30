@@ -1,0 +1,162 @@
+name: Release Multi-Arch Linux & Windows Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Workspace Tests, Clippy & Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: "! rg -n 'unsafe\\s*\\{|unsafe\\s+fn' src/"
+      - run: cargo test --workspace --release
+
+  linux-amd64:
+    name: Linux amd64 (.deb, .rpm, static musl)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nfpm
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build release-dist (gnu + musl)
+        run: |
+          cargo build --profile release-dist --target x86_64-unknown-linux-gnu
+          CC_x86_64_unknown_linux_musl=musl-gcc \
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+            cargo build --profile release-dist --target x86_64-unknown-linux-musl
+      - name: Differential parity vs curl
+        run: |
+          python3 tests/diff_vs_curl.py target/x86_64-unknown-linux-gnu/release-dist/postie
+          python3 tests/diff_vs_curl.py target/x86_64-unknown-linux-musl/release-dist/postie
+      - name: Package .deb, .rpm, and static musl
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release-dist/postie "dist/postie-${VERSION}-linux-amd64-musl"
+          sed -e "s|\${PKG_VERSION}|${VERSION}|g" -e "s|\${PKG_ARCH}|amd64|g" -e "s|\${PKG_BIN_PATH}|target/x86_64-unknown-linux-gnu/release-dist/postie|g" packaging/nfpm.yaml > dist/nfpm-amd64.yaml
+          nfpm package -f dist/nfpm-amd64.yaml -p deb -t "dist/postie_${VERSION}_amd64.deb"
+          sed -e "s|\${PKG_VERSION}|${VERSION}|g" -e "s|\${PKG_ARCH}|x86_64|g" -e "s|\${PKG_BIN_PATH}|target/x86_64-unknown-linux-gnu/release-dist/postie|g" packaging/nfpm.yaml > dist/nfpm-x86_64.yaml
+          nfpm package -f dist/nfpm-x86_64.yaml -p rpm -t "dist/postie-${VERSION}-1.x86_64.rpm"
+          rm -f dist/nfpm-*.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: dist/*
+
+  linux-arm64:
+    name: Linux arm64 (.deb, .rpm)
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nfpm
+      - name: Build release-dist (arm64)
+        run: cargo build --profile release-dist
+      - name: Differential parity vs curl
+        run: python3 tests/diff_vs_curl.py target/release-dist/postie
+      - name: Package .deb and .rpm
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          mkdir -p dist
+          sed -e "s|\${PKG_VERSION}|${VERSION}|g" -e "s|\${PKG_ARCH}|arm64|g" -e "s|\${PKG_BIN_PATH}|target/release-dist/postie|g" packaging/nfpm.yaml > dist/nfpm-arm64.yaml
+          nfpm package -f dist/nfpm-arm64.yaml -p deb -t "dist/postie_${VERSION}_arm64.deb"
+          sed -e "s|\${PKG_VERSION}|${VERSION}|g" -e "s|\${PKG_ARCH}|aarch64|g" -e "s|\${PKG_BIN_PATH}|target/release-dist/postie|g" packaging/nfpm.yaml > dist/nfpm-aarch64.yaml
+          nfpm package -f dist/nfpm-aarch64.yaml -p rpm -t "dist/postie-${VERSION}-1.aarch64.rpm"
+          rm -f dist/nfpm-*.yaml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist/*
+
+  windows-x64:
+    name: Windows x64 (.msi installer + .zip + install.ps1)
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test and build release-dist (MSVC)
+        shell: pwsh
+        run: |
+          cargo test --workspace --release
+          cargo build --profile release-dist
+          .\target\release-dist\postie.exe -V
+      - name: Build WiX .msi installer and portable .zip
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else {
+            (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # Portable zip archive
+          $stage = "dist\zip-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target\release-dist\postie.exe, LICENSE-MIT, LICENSE-APACHE $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\postie-$ver-x86_64-windows.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+          # Native MSI installer via WiX Toolset v5
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix build packaging\windows\postie.wxs `
+            -d "Version=$ver" `
+            -d "BinPath=target\release-dist\postie.exe" `
+            -o "dist\postie-$ver-x86_64-windows.msi"
+
+          Copy-Item packaging\windows\install.ps1 dist\install.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux-amd64, linux-arm64, windows-x64]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-artifacts
+        run: sha256sum * > SHA256SUMS
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

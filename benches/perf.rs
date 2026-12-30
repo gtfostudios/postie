@@ -227,7 +227,7 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
         (":scheme", "http"),
         (":authority", "127.0.0.1"),
         (":path", "/bench"),
-        ("user-agent", "postie/0.1.0"),
+        ("user-agent", "postie/0.2.0"),
         ("accept", "*/*"),
     ];
     let mut sink = std::io::sink();
@@ -307,7 +307,7 @@ fn main() {
         (":scheme", "https"),
         (":authority", "api.example.com"),
         (":path", "/v2/items?limit=100&offset=0"),
-        ("user-agent", "postie/0.1.0"),
+        ("user-agent", "postie/0.2.0"),
         ("accept", "application/json"),
         ("accept-encoding", "gzip, deflate, br, zstd"),
         ("cache-control", "no-cache"),

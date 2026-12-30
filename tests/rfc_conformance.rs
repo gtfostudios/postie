@@ -609,7 +609,7 @@ fn cookies_dump_header_stat_json_get_form_upload_retry_and_fail_with_body() {
     assert_eq!(ov.status.code(), Some(0));
     assert!(String::from_utf8(ov.stdout)
         .unwrap()
-        .contains("postie 0.1.0"));
+        .contains(concat!("postie ", env!("CARGO_PKG_VERSION"))));
     let oh = postie_cmd().arg("-h").output().unwrap();
     assert_eq!(oh.status.code(), Some(0));
     assert!(String::from_utf8(oh.stdout).unwrap().contains("--stat"));

@@ -1,5 +1,42 @@
 # Install
 
+## Prebuilt Packages (Linux `.deb` / `.rpm` and Windows Installer)
+
+### Linux (`.deb` / `.rpm`)
+
+Download the matching release package (`amd64` or `arm64`) and verify `SHA256SUMS` from GitHub Releases:
+
+```bash
+# Debian / Ubuntu
+sudo dpkg -i postie_0.2.0_amd64.deb
+
+# Fedora / RHEL / Rocky
+sudo rpm -Uvh postie-0.2.0-1.x86_64.rpm
+```
+
+You can also package `.deb` and `.rpm` artifacts locally from a built binary using `nfpm` and `packaging/nfpm.yaml`.
+
+### Windows (MSI Installer or Zero-Admin PowerShell)
+
+Option 1 (System-wide `.msi` installer, adds `%ProgramFiles%\GTFO Studios\postie` to System `PATH`, supports silent `/qn` installs and clean Add/Remove Programs uninstall):
+
+```powershell
+msiexec /i postie-0.2.0-x86_64-windows.msi
+```
+
+Option 2 (Zero-admin user install to `%LOCALAPPDATA%\Programs\postie`, verifies SHA-256 against `SHA256SUMS`, updates User `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/gtfostudios/postie/main/packaging/windows/install.ps1 | iex
+```
+
+To install from a local `postie.exe` or uninstall cleanly (passing `-ExecutionPolicy Bypass` on default Windows PowerShell policies):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\install.ps1 -LocalBinary .\postie.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\install.ps1 -Uninstall
+```
+
 ## Build from Source (Linux)
 
 Requirements: Rust stable toolchain (`1.88+` recommended for `as_chunks`; built and verified on `rustc 1.101.0`). No system OpenSSL, libcurl, zlib, or nghttp2 development headers are required.
@@ -15,7 +52,7 @@ Verify the install:
 
 ```bash
 postie -V
-# postie 0.1.0 (HTTP/1.1, HTTP/2, rustls/ring, sqwsh[gzip,deflate,br,zstd,dcb,dcz])
+# postie 0.2.0 (HTTP/1.1, HTTP/2, rustls/ring, sqwsh[gzip,deflate,br,zstd,dcb,dcz])
 ```
 
 For maximum release optimization (fat LTO), use `--profile release-dist`. To build with post-quantum hybrid TLS (`X25519MLKEM768` via `aws-lc-rs`, requires a C compiler and `cmake`; adds cold-start DRBG latency and ~1.25 to 2.0 MiB binary size):

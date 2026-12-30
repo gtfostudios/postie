@@ -10,14 +10,14 @@ Measured directly on real hardware with `/usr/bin/time -f %M` peak RSS (1 warmup
 
 | Hardware / Target | Local HTTP GET (`postie` vs `curl`) | Local HTTPS GET (`postie` vs `curl`) | Differential Parity |
 | :--- | :--- | :--- | :--- |
-| ARM Cortex-A76 (`aarch64-gnu`, 2.44 MiB) | 3.87 ms, 2.64 MiB vs 11.84 ms, 11.80 MiB | 7.63 ms, 3.39 MiB vs 16.66 ms, 15.26 MiB | 25/25 |
-| Intel Celeron J4105, no AVX (`x86_64-musl`, 3.06 MiB) | 4.28 ms, 1.45 MiB vs 13.05 ms, 10.45 MiB | 8.28 ms, 2.58 MiB vs 21.15 ms, 13.50 MiB | 25/25 (zero `SIGILL`) |
-| Intel Core i9-14900K WSL2 (`x86_64-musl`, 3.06 MiB) | 0.96 ms, 1.38 MiB vs 3.19 ms, 12.49 MiB | 1.70 ms, 2.38 MiB vs 5.00 ms, 14.75 MiB | 25/25 |
-| Intel Core i9-14900K Windows 11 (`postie.exe`, 0.1.0) | `-V`: 11.15 ms vs `curl.exe` 11.01 ms | WAN `example.com`: 58.71 ms vs `curl.exe` 64.98 ms | 28/28 unit tests |
+| ARM Cortex-A76 (`aarch64-gnu`, 2.50 MiB) | 3.87 ms, 2.64 MiB vs 11.84 ms, 11.80 MiB | 7.63 ms, 3.39 MiB vs 16.66 ms, 15.26 MiB | 25/25 |
+| Intel Celeron J4105, no AVX (`x86_64-musl`, 3.08 MiB) | 4.28 ms, 1.45 MiB vs 13.05 ms, 10.45 MiB | 8.28 ms, 2.58 MiB vs 21.15 ms, 13.50 MiB | 25/25 (zero `SIGILL`) |
+| Intel Core i9-14900K WSL2 (`x86_64-musl`, 3.08 MiB) | 0.96 ms, 1.38 MiB vs 3.19 ms, 12.49 MiB | 1.70 ms, 2.38 MiB vs 5.00 ms, 14.75 MiB | 25/25 |
+| Intel Core i9-14900K Windows 11 (`postie.exe`, 2.85 MiB) | `-V`: 13.24 ms vs `curl.exe` 13.20 ms | WAN `example.com`: 62.89 ms (`--http2`) vs `curl.exe` 63.32 ms | `install.ps1` + `--http2` verified |
 
 Timing timeline on ARM64: `postie -s --stat` runs in **3.67 ms / 2.95 MiB** vs Python `httpstat.py` at **114.33 ms / 16.91 MiB** (31.2x faster, 5.7x less RAM).
 
-The honest trade-off: the stripped `postie` binary (2.44 to 3.06 MiB with default `ring`, or 3.69 to 4.96 MiB with optional post-quantum `aws-lc-rs`) is larger on disk than `/usr/bin/curl` (322.5 KiB) because `curl` dynamically loads 33 shared libraries (`OpenSSL`, `nghttp2`, `brotli`, `zstd`, `libssh2`, `LDAP`, `RTMP`, `Kerberos`) at runtime, whereas `postie` embeds `rustls`, `ring`, `webpki-roots`, `sqwsh` (`gzip`, `deflate`, `br`, `zstd`, `dcb`, `dcz`), runtime-dispatched SIMD (`postie-hw`), and its own RFC 9113 HTTP/2 stack directly.
+The honest trade-off: the stripped `postie` binary (2.50 to 3.08 MiB with default `ring`, or 3.69 to 4.96 MiB with optional post-quantum `aws-lc-rs`) is larger on disk than `/usr/bin/curl` (322.5 KiB) because `curl` dynamically loads 33 shared libraries (`OpenSSL`, `nghttp2`, `brotli`, `zstd`, `libssh2`, `LDAP`, `RTMP`, `Kerberos`) at runtime, whereas `postie` embeds `rustls`, `ring`, `webpki-roots`, `sqwsh` (`gzip`, `deflate`, `br`, `zstd`, `dcb`, `dcz`), runtime-dispatched SIMD (`postie-hw`), and its own RFC 9113 HTTP/2 stack directly.
 
 ## Why We Built It
 

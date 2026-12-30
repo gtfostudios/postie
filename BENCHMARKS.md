@@ -8,9 +8,10 @@ Built with `rustc 1.101.0 (4fe83d837 2026-12-22)` using `--profile release-dist`
 
 | Target Triple / TLS Provider | Bytes | Size | Linking |
 | :--- | ---: | ---: | :--- |
-| `aarch64-unknown-linux-gnu` (`ring`, default) | 2,561,120 | 2.44 MiB | 4 dynamic libs (`libc`, `libgcc_s`, `ld-linux`, `vdso`) |
-| `x86_64-unknown-linux-gnu` (`ring`, default) | 3,077,016 | 2.93 MiB | Standard glibc dynamic libs |
-| `x86_64-unknown-linux-musl` (`ring`, default) | 3,212,296 | 3.06 MiB | Statically linked (0 external `.so` deps) |
+| `aarch64-unknown-linux-gnu` (`ring`, default) | 2,626,656 | 2.50 MiB | 4 dynamic libs (`libc`, `libgcc_s`, `ld-linux`, `vdso`) |
+| `x86_64-pc-windows-gnu` (`postie.exe`, `ring`) | 2,992,640 | 2.85 MiB | Windows system DLLs only (no MinGW runtime DLLs) |
+| `x86_64-unknown-linux-gnu` (`ring`, default) | 3,091,376 | 2.95 MiB | Standard glibc dynamic libs |
+| `x86_64-unknown-linux-musl` (`ring`, default) | 3,224,584 | 3.08 MiB | Statically linked (0 external `.so` deps) |
 | `aarch64-unknown-linux-gnu` (`aws-lc-rs+pq`) | 3,871,840 | 3.69 MiB | Optional post-quantum `X25519MLKEM768` build |
 | `x86_64-unknown-linux-gnu` (`aws-lc-rs+pq`) | 5,197,704 | 4.96 MiB | Optional post-quantum `X25519MLKEM768` build |
 | System `/usr/bin/curl` (`aarch64`) | 330,288 | 322.5 KiB | 33 shared libs (OpenSSL, nghttp2, brotli, zstd, SSH2, LDAP, RTMP, Kerberos) |
@@ -29,7 +30,7 @@ Local loopback benchmarks return an 18-byte `200 OK` body (1 warmup + 7 runs med
 | Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-musl` (`ring`) | 0.96 ms, 1.38 MiB vs 3.19 ms, 12.49 MiB | 1.70 ms, 2.38 MiB vs 5.00 ms, 14.75 MiB | 49.9 ms, 2.63 MiB vs 41.1 ms, 15.63 MiB | 81/81 Rust, 25/25 `diff_vs_curl.py` |
 | Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` (`ring`) | 1.25 ms, 2.89 MiB vs 3.19 ms, 12.49 MiB | 2.18 ms, 4.39 MiB vs 5.00 ms, 14.75 MiB | 49.5 ms, 4.64 MiB vs 41.1 ms, 15.63 MiB | 81/81 Rust, 25/25 `diff_vs_curl.py` |
 | Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` (`aws-lc-rs+pq`) | 1.22 ms, 3.62 MiB vs 3.19 ms, 12.49 MiB | 19.19 ms, 5.38 MiB vs 5.00 ms, 14.75 MiB | 53.2 ms, 5.88 MiB vs 41.1 ms, 15.63 MiB | 73/73 Rust, 25/25 `diff_vs_curl.py` |
-| Intel Core i9-14900K (Windows 11 build 26300, 0.1.0 baseline) | `x86_64-windows-gnu` | `postie -V` avg 11.15 ms vs `curl.exe` 11.01 ms | WAN `example.com`: 58.71 ms vs `curl.exe` 64.98 ms | `--http2` 200 OK (41.4 ms `--stat`) | 28/28 unit tests |
+| Intel Core i9-14900K (Windows 11 Pro, `postie 0.2.0`) | `x86_64-windows-gnu` (`ring`) | `postie -V` med 13.24 ms vs `curl.exe` 13.20 ms | `install.ps1` + `-Uninstall` verified | WAN `example.com`: 62.89 ms (`--http2`) vs `curl.exe` 63.32 ms | `--http2` 200 OK (51.4 ms `--stat`) |
 
 Note on Windows 11: the built-in `curl.exe` reports `option --http2: the installed libcurl version does not support this`, while `postie.exe` negotiates HTTP/2 over ALPN directly with zero extra DLLs.
 

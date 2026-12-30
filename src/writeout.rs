@@ -88,7 +88,7 @@ pub fn format_write_out_streams(
                     match var {
                         "stderr" => to_stderr = true,
                         "stdout" => to_stderr = false,
-                        "http_code" | "response_code" => {
+                        "http_code" | "response_code" | "status" => {
                             let _ = write!(dst, "{:03}", stats.status_code);
                         }
                         "http_version" => {
@@ -99,7 +99,7 @@ pub fn format_write_out_streams(
                             });
                         }
                         "scheme" => dst.push_str(stats.scheme),
-                        "size_download" => {
+                        "size_download" | "bytes" => {
                             let _ = write!(dst, "{}", stats.bytes_received);
                         }
                         "size_header" => {
@@ -112,7 +112,7 @@ pub fn format_write_out_streams(
                             let _ = write!(dst, "{:.0}", stats.download_bps());
                         }
                         "content_type" => dst.push_str(&stats.content_type),
-                        "url_effective" => dst.push_str(&stats.final_url),
+                        "url_effective" | "url" => dst.push_str(&stats.final_url),
                         "redirect_url" => dst.push_str(&stats.redirect_url),
                         "num_redirects" => {
                             let _ = write!(dst, "{}", stats.redirect_count);
@@ -127,6 +127,11 @@ pub fn format_write_out_streams(
                         "time_pretransfer" => fmt_dur(dst, stats.pre_transfer_time),
                         "time_starttransfer" => fmt_dur(dst, stats.ttfb),
                         "time_total" => fmt_dur(dst, stats.total_time),
+                        "dns_ms" => fmt_ms(dst, stats.dns_time),
+                        "connect_ms" => fmt_ms(dst, stats.connect_time),
+                        "tls_ms" => fmt_ms(dst, stats.tls_time),
+                        "ttfb_ms" => fmt_ms(dst, stats.ttfb),
+                        "total_ms" => fmt_ms(dst, stats.total_time),
                         unknown => {
                             if let Some(err) = warn_stderr.as_deref_mut() {
                                 let _ = writeln!(
@@ -186,6 +191,10 @@ fn fmt_dur(out: &mut String, d: Duration) {
     let _ = write!(out, "{}.{:06}", d.as_secs(), d.subsec_micros());
 }
 
+fn fmt_ms(out: &mut String, d: Duration) {
+    let _ = write!(out, "{:.2}", d.as_secs_f64() * 1000.0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{format_write_out, format_write_out_streams, TransferStats};
@@ -228,6 +237,16 @@ mod tests {
         );
         assert_eq!(routed.stdout, "200ok");
         assert_eq!(routed.stderr, "err:443");
+
+        let short = format_write_out(
+            "%{status} %{bytes} %{url} %{dns_ms} %{connect_ms} %{tls_ms} %{ttfb_ms} %{total_ms}",
+            &stats,
+            &mut warn,
+        );
+        assert_eq!(
+            short,
+            "200 42 https://example.test/ok 0.10 0.20 0.50 0.90 1023.46"
+        );
     }
 
     #[test]

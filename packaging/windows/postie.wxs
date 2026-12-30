@@ -1,0 +1,41 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="postie"
+    Manufacturer="GTFO Studios"
+    Version="$(var.Version)"
+    UpgradeCode="A9E4B2F0-7C61-4D83-9A15-2E8C6D4F1B30"
+    Scope="perMachine">
+
+    <SummaryInformation Description="postie - Synchronous Rust HTTP/1.1, HTTP/2, and TLS CLI" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="ManufacturerFolder" Name="GTFO Studios">
+        <Directory Id="INSTALLFOLDER" Name="postie" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="PostieFiles" Directory="INSTALLFOLDER">
+      <Component Id="PostieBinary" Guid="C4B9E3A1-5F28-4E6D-8B47-9D1C3E5A7F20">
+        <File Id="PostieExe" Source="$(var.BinPath)" KeyPath="yes" />
+        <Environment
+          Id="PostieSystemPath"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Permanent="no"
+          Part="last"
+          Action="set"
+          System="yes" />
+      </Component>
+      <Component Id="PostieLicenses" Guid="E7D2A5C8-3B19-4F0E-A624-8C3B5D7E9A11">
+        <File Id="LicenseMit" Source="LICENSE-MIT" KeyPath="yes" />
+        <File Id="LicenseApache" Source="LICENSE-APACHE" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="postie CLI" Level="1">
+      <ComponentGroupRef Id="PostieFiles" />
+    </Feature>
+  </Package>
+</Wix>

@@ -65,7 +65,9 @@
 
 ## `--write-out` Variables
 
-Supported variables: `%{http_code}`, `%{response_code}`, `%{http_version}`, `%{scheme}`, `%{size_download}`, `%{size_header}`, `%{size_upload}`, `%{speed_download}`, `%{content_type}`, `%{url_effective}`, `%{redirect_url}`, `%{num_redirects}`, `%{remote_ip}`, `%{remote_port}`, `%{time_namelookup}`, `%{time_connect}`, `%{time_appconnect}`, `%{time_pretransfer}`, `%{time_starttransfer}`, `%{time_total}`, `%{stderr}`, `%{stdout}`, plus `%%`, `\n`, `\r`, and `\t`.
+Supported compatibility variables: `%{http_code}`, `%{response_code}`, `%{http_version}`, `%{scheme}`, `%{size_download}`, `%{size_header}`, `%{size_upload}`, `%{speed_download}`, `%{content_type}`, `%{url_effective}`, `%{redirect_url}`, `%{num_redirects}`, `%{remote_ip}`, `%{remote_port}`, `%{time_namelookup}`, `%{time_connect}`, `%{time_appconnect}`, `%{time_pretransfer}`, `%{time_starttransfer}`, `%{time_total}`, `%{stderr}`, `%{stdout}`, plus `%%`, `\n`, `\r`, and `\t`.
+
+`postie`-native short aliases: `%{status}`, `%{bytes}`, `%{url}`, `%{dns_ms}`, `%{connect_ms}`, `%{tls_ms}`, `%{ttfb_ms}`, and `%{total_ms}` (milliseconds formatted to two decimal places).
 
 ## Exit Codes
 

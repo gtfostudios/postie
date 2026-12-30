@@ -21,11 +21,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Zero-unsafe check
         run: "! rg -n 'unsafe\\s*\\{|unsafe\\s+fn' src/"
       - name: Test (release)
-        run: cargo test --release
+        run: cargo test --workspace --release
       - name: Build release
         run: cargo build --release
       - name: Differential parity vs curl
