@@ -115,6 +115,9 @@ pub struct Config {
     pub retry_connrefused: bool,
     pub retry_all_errors: bool,
     pub stat_mode: bool,
+    pub ai_mode: bool,
+    pub ai_max_body: usize,
+    pub ai_top: usize,
     pub show_version: bool,
     pub show_help: bool,
 }
@@ -173,6 +176,9 @@ impl Default for Config {
             retry_connrefused: false,
             retry_all_errors: false,
             stat_mode: false,
+            ai_mode: false,
+            ai_max_body: crate::ai::DEFAULT_AI_MAX_BODY,
+            ai_top: crate::ai::DEFAULT_AI_TOP,
             show_version: false,
             show_help: false,
         }
@@ -240,6 +246,9 @@ pub fn help_text() -> String {
                --retry-connrefused       Also retry on connection refused errors\n\
                --retry-all-errors        Retry on any transfer or HTTP >= 400 error\n\
                --stat                    Print transfer timing timeline on stderr\n\
+               --ai                      Emit compact agent-readable probe summary\n\
+               --max-body <chars>        Max body preview chars in --ai mode (default: 512, 0 = omit)\n\
+               --top <n>                 Max response headers in --ai mode (default: 25, 0 = all)\n\
            -V, --version                 Print version and exit\n\
            -h, --help                    Print this help and exit\n"
     )
@@ -363,6 +372,19 @@ where
         "cert" => cfg.cert = Some(take_val(name, iter)?),
         "key" => cfg.key = Some(take_val(name, iter)?),
         "stat" => cfg.stat_mode = true,
+        "ai" => cfg.ai_mode = true,
+        "max-body" => {
+            let v = take_val(name, iter)?;
+            cfg.ai_max_body = v
+                .parse::<usize>()
+                .map_err(|_| PostieError::Cli(format!("option --{name}: invalid integer {v}")))?;
+        }
+        "top" => {
+            let v = take_val(name, iter)?;
+            cfg.ai_top = v
+                .parse::<usize>()
+                .map_err(|_| PostieError::Cli(format!("option --{name}: invalid integer {v}")))?;
+        }
         "http1.0" => cfg.http_version = HttpVersionPref::Http10,
         "http1.1" => cfg.http_version = HttpVersionPref::Http11,
         "http2" => cfg.http_version = HttpVersionPref::Http2,
@@ -903,5 +925,33 @@ mod tests {
             parse(&["--resolve", "bad", "http://example.com"]),
             Err(PostieError::Cli(_))
         ));
+        assert!(matches!(
+            parse(&["--top", "abc", "http://example.com"]),
+            Err(PostieError::Cli(_))
+        ));
+        assert!(matches!(
+            parse(&["--max-body", "-5", "http://example.com"]),
+            Err(PostieError::Cli(_))
+        ));
+    }
+
+    #[test]
+    fn parses_ai_flags_and_defaults() {
+        let def = parse(&["http://example.com"]).unwrap();
+        assert!(!def.ai_mode);
+        assert_eq!(def.ai_max_body, 512);
+        assert_eq!(def.ai_top, 25);
+
+        let custom = parse(&[
+            "--ai",
+            "--max-body=0",
+            "--top",
+            "10",
+            "http://example.com/health",
+        ])
+        .unwrap();
+        assert!(custom.ai_mode);
+        assert_eq!(custom.ai_max_body, 0);
+        assert_eq!(custom.ai_top, 10);
     }
 }

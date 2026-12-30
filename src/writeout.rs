@@ -7,6 +7,7 @@ use std::time::Duration;
 /// Transfer telemetry captured for `-w` templates and `--stat` timing output.
 #[derive(Debug, Clone, Default)]
 pub struct TransferStats {
+    pub request_method: String,
     pub status_code: u16,
     pub protocol_version: &'static str,
     pub scheme: &'static str,
@@ -25,6 +26,7 @@ pub struct TransferStats {
     pub pre_transfer_time: Duration,
     pub ttfb: Duration,
     pub total_time: Duration,
+    pub response_headers: Vec<(String, String)>,
     pub trailers: Vec<(String, String)>,
     pub retry_after: Option<Duration>,
 }

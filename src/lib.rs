@@ -1,6 +1,7 @@
 //! Clean-room, zero-copy Rust HTTP/1.1, HTTP/2, and TLS CLI with built-in transfer timing.
 #![forbid(unsafe_code)]
 
+pub mod ai;
 pub mod base64;
 pub mod buf;
 pub mod chunked;
@@ -196,6 +197,70 @@ impl<W: Write> Write for OutputSink<W> {
     }
 }
 
+/// Wraps a sink in `--ai` mode so body bytes are bounded-captured for `#body` previews
+/// while still honoring `-o <file>` / `-O` persistence when requested.
+struct AiCaptureSink<S> {
+    inner: Option<S>,
+    capture: ai::AiBodyCapture,
+}
+
+impl<S: client::TransferSink> client::TransferSink for AiCaptureSink<S> {
+    fn bytes_written(&self) -> u64 {
+        self.inner.as_ref().map_or_else(
+            || self.capture.total_bytes(),
+            client::TransferSink::bytes_written,
+        )
+    }
+
+    fn can_reset(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_none_or(client::TransferSink::can_reset)
+    }
+
+    fn reset_for_retry(&mut self) -> io::Result<()> {
+        self.capture.reset();
+        if let Some(inner) = self.inner.as_mut() {
+            inner.reset_for_retry()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_resume_append(&mut self, offset: u64) -> io::Result<()> {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.prepare_resume_append(offset)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_truncate_restart(&mut self) -> io::Result<()> {
+        self.capture.reset();
+        if let Some(inner) = self.inner.as_mut() {
+            inner.prepare_truncate_restart()?;
+        }
+        Ok(())
+    }
+}
+
+impl<S: Write> Write for AiCaptureSink<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = if let Some(inner) = self.inner.as_mut() {
+            inner.write(buf)?
+        } else {
+            buf.len()
+        };
+        self.capture.push(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(inner) = self.inner.as_mut() {
+            inner.flush()?;
+        }
+        Ok(())
+    }
+}
+
 /// Runs the CLI against standard process stdout and stderr.
 #[must_use]
 pub fn run_cli<I>(args: I) -> i32
@@ -221,10 +286,16 @@ where
     W: Write,
     E: Write,
 {
-    let config = match Config::parse(args) {
+    let raw_args: Vec<String> = args.into_iter().collect();
+    let want_ai = raw_args.iter().any(|a| a == "--ai");
+    let config = match Config::parse(raw_args) {
         Ok(cfg) => cfg,
         Err(err) => {
-            let _ = writeln!(stderr, "postie: ({}) {err}", err.exit_code());
+            if want_ai {
+                let _ = writeln!(stderr, "{}", ai::format_ai_error(&err.to_string()));
+            } else {
+                let _ = writeln!(stderr, "postie: ({}) {err}", err.exit_code());
+            }
             return err.exit_code();
         }
     };
@@ -265,50 +336,112 @@ where
         _ => None,
     };
 
-    let (result, stats) = match output_path.as_deref() {
-        Some(path) if is_discard_path(path) => {
-            let mut sink = OutputSink::<W>::Discard;
-            client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset)
-        }
-        Some(path) => {
-            let mut sink = OutputSink::<W>::File {
-                path: path.to_string(),
-                writer: None,
-                initial_offset: 0,
-                append_mode: false,
-                bytes_written: 0,
-            };
-            let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
-            if res.0.is_ok() {
-                // Only create an empty file when we weren't already complete via 416 resume.
-                let already_done = res.1.status_code == 416;
-                if !already_done {
-                    if let Err(e) = sink.ensure_file().and_then(|()| sink.flush()) {
-                        let err = PostieError::OutputWrite(e.to_string());
-                        emit_error(&config, &err, &mut stderr);
-                        emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
-                        return err.exit_code();
-                    }
-                }
-            } else {
-                let _ = sink.flush();
+    let mut ai_capture: Option<ai::AiBodyCapture> = None;
+
+    let (result, stats) = if config.ai_mode {
+        match output_path.as_deref() {
+            Some(path) if is_discard_path(path) => {
+                let mut sink = AiCaptureSink::<OutputSink<W>> {
+                    inner: Some(OutputSink::Discard),
+                    capture: ai::AiBodyCapture::new(config.ai_max_body),
+                };
+                let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
+                ai_capture = Some(sink.capture);
+                res
             }
-            res
+            Some(path) => {
+                let mut sink = AiCaptureSink::<OutputSink<W>> {
+                    inner: Some(OutputSink::File {
+                        path: path.to_string(),
+                        writer: None,
+                        initial_offset: 0,
+                        append_mode: false,
+                        bytes_written: 0,
+                    }),
+                    capture: ai::AiBodyCapture::new(config.ai_max_body),
+                };
+                let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
+                if res.0.is_ok() {
+                    let already_done = res.1.status_code == 416;
+                    if !already_done {
+                        if let Some(inner) = sink.inner.as_mut() {
+                            if let Err(e) = inner.ensure_file().and_then(|()| inner.flush()) {
+                                let err = PostieError::OutputWrite(e.to_string());
+                                emit_error(&config, &err, &mut stderr);
+                                emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
+                                return err.exit_code();
+                            }
+                        }
+                    }
+                } else {
+                    let _ = sink.flush();
+                }
+                ai_capture = Some(sink.capture);
+                res
+            }
+            None => {
+                let mut sink = AiCaptureSink::<OutputSink<W>> {
+                    inner: None,
+                    capture: ai::AiBodyCapture::new(config.ai_max_body),
+                };
+                let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
+                ai_capture = Some(sink.capture);
+                res
+            }
         }
-        None => {
-            let mut sink = OutputSink::Stdout {
-                writer: &mut stdout,
-                bytes_written: 0,
-            };
-            let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
-            let _ = sink.flush();
-            res
+    } else {
+        match output_path.as_deref() {
+            Some(path) if is_discard_path(path) => {
+                let mut sink = OutputSink::<W>::Discard;
+                client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset)
+            }
+            Some(path) => {
+                let mut sink = OutputSink::<W>::File {
+                    path: path.to_string(),
+                    writer: None,
+                    initial_offset: 0,
+                    append_mode: false,
+                    bytes_written: 0,
+                };
+                let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
+                if res.0.is_ok() {
+                    // Only create an empty file when we weren't already complete via 416 resume.
+                    let already_done = res.1.status_code == 416;
+                    if !already_done {
+                        if let Err(e) = sink.ensure_file().and_then(|()| sink.flush()) {
+                            let err = PostieError::OutputWrite(e.to_string());
+                            emit_error(&config, &err, &mut stderr);
+                            emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
+                            return err.exit_code();
+                        }
+                    }
+                } else {
+                    let _ = sink.flush();
+                }
+                res
+            }
+            None => {
+                let mut sink = OutputSink::Stdout {
+                    writer: &mut stdout,
+                    bytes_written: 0,
+                };
+                let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
+                let _ = sink.flush();
+                res
+            }
         }
     };
 
     if config.stat_mode {
         let waterfall = stat::format_waterfall(&stats, stat::should_use_color());
         let _ = stderr.write_all(waterfall.as_bytes());
+    }
+
+    if config.ai_mode && (result.is_ok() || (config.fail_with_body && stats.status_code > 0)) {
+        if let Some(cap) = ai_capture.as_ref() {
+            let summary = ai::format_ai_response(&stats, cap, &config);
+            let _ = stdout.write_all(summary.as_bytes());
+        }
     }
 
     if let Err(err) = &result {
@@ -356,7 +489,9 @@ fn derive_remote_name(raw_url: &str) -> Result<String, PostieError> {
 }
 
 fn emit_error<E: Write>(config: &Config, err: &PostieError, stderr: &mut E) {
-    if !config.silent || config.show_error {
+    if config.ai_mode {
+        let _ = writeln!(stderr, "{}", ai::format_ai_error(&err.to_string()));
+    } else if !config.silent || config.show_error {
         let _ = writeln!(stderr, "postie: ({}) {err}", err.exit_code());
     }
 }

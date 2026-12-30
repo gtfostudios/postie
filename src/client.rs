@@ -380,6 +380,11 @@ fn execute_once<W: TransferSink, E: Write>(
     let decode_limits = encoding::default_decode_limits();
 
     loop {
+        stats.request_method = method.clone();
+        stats.content_type.clear();
+        if config.ai_mode {
+            stats.response_headers.clear();
+        }
         stats.scheme = if current_url.is_https() {
             "https"
         } else {
@@ -524,6 +529,9 @@ fn execute_once<W: TransferSink, E: Write>(
                         stats.ttfb = start.elapsed();
                         stats.status_code = head.status_code;
                         stats.header_bytes = head.raw_header_bytes;
+                        if config.ai_mode {
+                            stats.response_headers = head.headers.clone();
+                        }
                         if let Some(ct) = head.header("content-type") {
                             stats.content_type = ct.to_string();
                         }
@@ -582,7 +590,7 @@ fn execute_once<W: TransferSink, E: Write>(
                             {
                                 redirect_loc = Some(loc.to_string());
                                 if let Some(w) = raw_out.as_deref_mut() {
-                                    if config.include_headers {
+                                    if !config.ai_mode && config.include_headers {
                                         w.write_all(&raw_hdrs)
                                             .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
                                     }
@@ -628,7 +636,7 @@ fn execute_once<W: TransferSink, E: Write>(
 
                         if let Some(w) = raw_out.as_deref_mut() {
                             dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
-                            if config.include_headers || config.head_only {
+                            if !config.ai_mode && (config.include_headers || config.head_only) {
                                 w.write_all(&raw_hdrs)
                                     .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
                             }
@@ -899,6 +907,15 @@ fn execute_once<W: TransferSink, E: Write>(
                 .headers_named("Content-Encoding")
                 .map(str::to_string)
                 .collect();
+            let captured_headers: Vec<(String, String)> = if config.ai_mode {
+                parsed
+                    .headers
+                    .iter()
+                    .map(|h| (h.name.to_string(), h.value.to_string()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             break Ok((
                 status,
                 end,
@@ -912,6 +929,7 @@ fn execute_once<W: TransferSink, E: Write>(
                 retry_after,
                 www_auth,
                 proxy_auth,
+                captured_headers,
             ));
         };
         let (
@@ -927,6 +945,7 @@ fn execute_once<W: TransferSink, E: Write>(
             retry_after,
             www_auth,
             proxy_auth,
+            captured_headers,
         ) = match read_res {
             Ok(tuple) => tuple,
             Err(PostieError::EmptyResponse | PostieError::TransportIo(_)) if reused_conn => {
@@ -945,6 +964,9 @@ fn execute_once<W: TransferSink, E: Write>(
         stats.protocol_version = http_ver;
         stats.header_bytes = header_end as u64;
         stats.retry_after = retry_after;
+        if config.ai_mode {
+            stats.response_headers = captured_headers;
+        }
         if let Some(ref loc) = location {
             stats.redirect_url = current_url
                 .resolve_location(loc)
@@ -1062,7 +1084,7 @@ fn execute_once<W: TransferSink, E: Write>(
             stats.redirect_url = next_url.as_effective_string();
 
             let raw_hdr = &io_buf.filled()[..header_end];
-            if config.include_headers {
+            if !config.ai_mode && config.include_headers {
                 out.write_all(raw_hdr)
                     .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
             }
@@ -1128,7 +1150,7 @@ fn execute_once<W: TransferSink, E: Write>(
 
         let raw_hdr = &io_buf.filled()[..header_end];
         dump_headers_opt(raw_hdr, &mut dump_file, dump_to_stdout, out)?;
-        if config.include_headers || config.head_only {
+        if !config.ai_mode && (config.include_headers || config.head_only) {
             out.write_all(raw_hdr)
                 .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
         }
@@ -1249,7 +1271,7 @@ fn emit_trailers<W: Write, E: Write>(
         }
     }
     dump_headers_opt(&raw, dump_file, dump_to_stdout, out)?;
-    if config.include_headers {
+    if !config.ai_mode && config.include_headers {
         out.write_all(&raw)
             .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
     }

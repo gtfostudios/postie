@@ -327,3 +327,128 @@ fn exit_code_28_max_time_timeout() {
     assert_eq!(out.status.code(), Some(28));
     handle.join().unwrap();
 }
+
+#[test]
+fn ai_mode_redacts_sensitive_headers_truncates_body_and_tracks_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // Hop 1: 302 redirect
+        let (mut s1, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut s1);
+        let r1 = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = s1.write_all(r1.as_bytes());
+        let _ = s1.flush();
+
+        // Hop 2: 200 JSON with sensitive headers and long body
+        let (mut s2, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut s2);
+        let body =
+            "BEGIN_JSON_{\"alpha\":\"0123456789_middle_content_clipped_here_0123456789\"}_END_JSON";
+        let r2 = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json; charset=utf-8\r\n\
+             Set-Cookie: sid=top_secret_cookie; HttpOnly\r\n\
+             Authorization: Bearer hidden_token\r\n\
+             X-API-Key: key_secret_999\r\n\
+             Proxy-Authenticate: Basic realm=\"gw\"\r\n\
+             X-Note: hello\tworld\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s2.write_all(r2.as_bytes());
+        let _ = s2.flush();
+    });
+
+    let out = postie_cmd()
+        .args([
+            "-L",
+            "--ai",
+            "--top",
+            "6",
+            "--max-body",
+            "32",
+            &format!("http://{addr}/start"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let first = stdout.lines().next().unwrap();
+    assert!(first.starts_with("@postie method=GET status=200 proto=h1 ms="));
+    assert!(first.contains("ct=application/json redirects=1"));
+    assert!(first.contains(&format!("url=http://{addr}/final")));
+    assert!(stdout.contains("#headers[6/8]\tname\tvalue\n"));
+    assert!(stdout.contains("Set-Cookie\tREDACTED\n"));
+    assert!(stdout.contains("Authorization\tREDACTED\n"));
+    assert!(stdout.contains("X-API-Key\tREDACTED\n"));
+    assert!(stdout.contains("Proxy-Authenticate\tREDACTED\n"));
+    assert!(stdout.contains("X-Note\thello world\n"));
+    assert!(!stdout.contains("top_secret_cookie"));
+    assert!(!stdout.contains("hidden_token"));
+    assert!(!stdout.contains("key_secret_999"));
+    assert!(stdout.contains("> omitted=2 next=\"postie --ai --top 8 "));
+    assert!(stdout.contains("#body[32/81]\ttext\n"));
+    assert!(stdout.contains("BEGIN_JSON_"));
+    assert!(stdout.contains("~"));
+    assert!(stdout.contains("_END_JSON"));
+    assert!(stdout.contains("> omitted=49 next=\"postie --ai --max-body 81 "));
+    handle.join().unwrap();
+}
+
+#[test]
+fn ai_mode_binary_max_body_zero_and_single_line_errors() {
+    // 1. Binary response emits binary=true and skips #body
+    let (bin_url, h_bin) = spawn_single(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 6\r\n\r\n\x00\x01\x02\x03\x04\x05",
+    );
+    let bin_out = postie_cmd().args(["--ai", &bin_url]).output().unwrap();
+    assert_eq!(bin_out.status.code(), Some(0));
+    let bin_stdout = String::from_utf8(bin_out.stdout).unwrap();
+    assert!(bin_stdout.lines().next().unwrap().ends_with(" binary=true"));
+    assert!(!bin_stdout.contains("#body["));
+    h_bin.join().unwrap();
+
+    // 2. --max-body 0 omits #body for text responses
+    let (txt_url, h_txt) = spawn_single(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+    );
+    let zero_out = postie_cmd()
+        .args(["--ai", "--max-body", "0", &txt_url])
+        .output()
+        .unwrap();
+    assert_eq!(zero_out.status.code(), Some(0));
+    let zero_stdout = String::from_utf8(zero_out.stdout).unwrap();
+    assert!(zero_stdout.contains("bytes=5 ct=text/plain"));
+    assert!(!zero_stdout.contains("#body["));
+    h_txt.join().unwrap();
+
+    // 3. Connection refused under --ai emits !err postie: on stderr and preserves exit code 7
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let err_out = postie_cmd()
+        .args(["--ai", &format!("http://{dead_addr}/")])
+        .output()
+        .unwrap();
+    assert_eq!(err_out.status.code(), Some(7));
+    assert!(err_out.stdout.is_empty());
+    let stderr = String::from_utf8(err_out.stderr).unwrap();
+    assert!(stderr.starts_with("!err postie: "));
+    assert_eq!(stderr.lines().count(), 1);
+
+    // 4. Unknown flag under --ai emits !err postie: on stderr with exit code 2
+    let cli_err = postie_cmd()
+        .args(["--ai", "--not-a-real-flag", "http://127.0.0.1/"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_err.status.code(), Some(2));
+    let cli_stderr = String::from_utf8(cli_err.stderr).unwrap();
+    assert!(cli_stderr.starts_with("!err postie: "));
+    assert_eq!(cli_stderr.lines().count(), 1);
+}

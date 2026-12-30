@@ -2,6 +2,11 @@
 
 All notable changes to `postie` are documented in this file. This project follows [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+- **Agent-readable HTTP probe mode (`--ai`, `--max-body <chars>`, `--top <n>`):** Added `src/ai.rs` emitting a bounded `@postie method=<M> status=<code> proto=<h1|h2> ms=<t> bytes=<N> ct=<ct> redirects=<r> url=<final_url>` summary line, `#headers[shown/total]` TSV table (single-line sanitized with automatic `REDACTED` masking for `set-cookie`, `authorization`, `x-api-key`, `proxy-authenticate`, and other credential/token headers), bounded head+tail 60/40 middle-truncated `#body[preview_chars/total_bytes]` preview for text/JSON/HTML/XML responses (`binary=true` on Line 1 for binary payloads, `--max-body 0` to omit, default `512`, `--top` default `25`, `0` = all), `> omitted=N` truncation receipts, and single-line `!err postie: <cause>` errors on stderr with existing numeric exit codes. Default raw `curl`-compatible stdout remains untouched.
+
 ## 0.2.0 - 2026-12-30
 
 ### Added

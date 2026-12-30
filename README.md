@@ -49,7 +49,14 @@ postie --http2 --cacert ./ca.pem --resolve example.test:8443:127.0.0.1 https://e
 
 # Built-in proportional timing timeline on stderr
 postie -s -o /dev/null --stat https://example.com/
+
+# Compact agent-readable HTTP probe summary (--ai, --top <N>, --max-body <chars>)
+postie --ai https://example.com/api
+postie --ai --top 10 --max-body 256 -L https://example.com/
+postie --ai --max-body 0 https://example.com/health
 ```
+
+Default stdout stays raw `curl`-compatible response bytes. Passing `--ai` switches stdout to a bounded `@postie` summary line (`method`, `status`, `proto`, `ms`, `bytes`, `ct`, `redirects`, `url`, plus `binary=true` for binary payloads), a sanitized `#headers[shown/total]` TSV table (auto-redacting sensitive auth and cookie headers such as `set-cookie`, `authorization`, `x-api-key`, and `proxy-authenticate` to `REDACTED`), and a 60/40 middle-truncated single-line `#body[preview_chars/total_bytes]` preview for text/JSON/HTML/XML payloads (`--max-body 0` omits the body preview; `--top 0` prints all headers). Errors under `--ai` print a single-line `!err postie: <cause>` on stderr while keeping the same numeric exit codes.
 
 Sample `--stat` output over HTTP/2:
 
@@ -83,7 +90,7 @@ cargo test --workspace
 python3 tests/diff_vs_curl.py target/release/postie
 ```
 
-The test suite runs offline with zero external network access: 83 Rust tests across the workspace (41 unit, 12 HTTP/1.1 integration, 10 RFC/adversarial conformance, 12 feature/proxy/mTLS/resume/retry integration tests, and 8 `postie-hw` SIMD tests) plus 25 head-to-head differential checks in [`tests/diff_vs_curl.py`](tests/diff_vs_curl.py).
+The test suite runs offline with zero external network access: 92 Rust tests across the workspace (48 unit, 14 HTTP/1.1 integration, 10 RFC/adversarial conformance, 12 feature/proxy/mTLS/resume/retry integration tests, and 8 `postie-hw` SIMD tests) plus 25 head-to-head differential checks in [`tests/diff_vs_curl.py`](tests/diff_vs_curl.py).
 
 ## Scope
 
