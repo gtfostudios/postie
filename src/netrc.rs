@@ -37,10 +37,10 @@ pub fn default_netrc_path() -> Option<PathBuf> {
 
 /// Looks up `host` in an explicit `--netrc-file` or the default `.netrc` location.
 ///
-/// Missing default files return `Ok(None)`; an explicit unreadable file returns `ReadFileError`.
+/// Missing default files return `Ok(None)`; an explicit unreadable file returns `InputRead`.
 ///
 /// # Errors
-/// Returns [`PostieError::ReadFileError`] if an explicitly requested file cannot be read.
+/// Returns [`PostieError::InputRead`] if an explicitly requested file cannot be read.
 pub fn lookup_credentials(
     host: &str,
     explicit_path: Option<&str>,
@@ -58,7 +58,7 @@ pub fn lookup_credentials(
             return Ok(None);
         }
         Err(e) => {
-            return Err(PostieError::ReadFileError(format!(
+            return Err(PostieError::InputRead(format!(
                 "cannot read netrc file {}: {e}",
                 path.display()
             )));

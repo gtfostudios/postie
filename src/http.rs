@@ -42,22 +42,22 @@ impl<'a> ResponseHead<'a> {
     /// Parses and validates all `Content-Length` headers (rejecting conflicting duplicates and signs).
     ///
     /// # Errors
-    /// Returns [`PostieError::RecvError`] if any `Content-Length` is invalid or conflicts.
+    /// Returns [`PostieError::TransportIo`] if any `Content-Length` is invalid or conflicts.
     pub fn content_length(&self) -> Result<Option<u64>, PostieError> {
         let mut seen: Option<u64> = None;
         for v in self.headers_named("Content-Length") {
             let t = v.trim();
             if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(PostieError::RecvError(format!(
+                return Err(PostieError::TransportIo(format!(
                     "invalid Content-Length: {v}"
                 )));
             }
             let n = t
                 .parse::<u64>()
-                .map_err(|_| PostieError::RecvError(format!("invalid Content-Length: {v}")))?;
+                .map_err(|_| PostieError::TransportIo(format!("invalid Content-Length: {v}")))?;
             if let Some(prev) = seen {
                 if prev != n {
-                    return Err(PostieError::RecvError(
+                    return Err(PostieError::TransportIo(
                         "conflicting duplicate Content-Length headers".into(),
                     ));
                 }
@@ -130,10 +130,10 @@ pub fn find_header_end(buf: &[u8]) -> Option<usize> {
 /// Parses an HTTP/1.x status line and header block without copying header strings.
 ///
 /// # Errors
-/// Returns [`PostieError::RecvError`] if the status line is malformed.
+/// Returns [`PostieError::TransportIo`] if the status line is malformed.
 pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> {
     let text = std::str::from_utf8(raw)
-        .map_err(|_| PostieError::RecvError("non-UTF-8 response headers".into()))?;
+        .map_err(|_| PostieError::TransportIo("non-UTF-8 response headers".into()))?;
     let bytes = text.as_bytes();
     let len = bytes.len();
 
@@ -147,30 +147,30 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
     let mut parts = status_line.split_ascii_whitespace();
     let version_tok = parts
         .next()
-        .ok_or_else(|| PostieError::RecvError("empty HTTP status line".into()))?;
+        .ok_or_else(|| PostieError::TransportIo("empty HTTP status line".into()))?;
     let version = version_tok
         .strip_prefix("HTTP/")
         .filter(|&v| v == "1.0" || v == "1.1")
         .ok_or_else(|| {
-            PostieError::RecvError(format!("unsupported HTTP version: {version_tok}"))
+            PostieError::TransportIo(format!("unsupported HTTP version: {version_tok}"))
         })?;
     let code_str = parts
         .next()
-        .ok_or_else(|| PostieError::RecvError("missing HTTP status code".into()))?;
+        .ok_or_else(|| PostieError::TransportIo("missing HTTP status code".into()))?;
     let cb = code_str.as_bytes();
     if cb.len() != 3
         || !cb[0].is_ascii_digit()
         || !cb[1].is_ascii_digit()
         || !cb[2].is_ascii_digit()
     {
-        return Err(PostieError::RecvError(format!(
+        return Err(PostieError::TransportIo(format!(
             "invalid HTTP status code: {code_str}"
         )));
     }
     let status_code =
         u16::from(cb[0] - b'0') * 100 + u16::from(cb[1] - b'0') * 10 + u16::from(cb[2] - b'0');
     if !(100..=599).contains(&status_code) {
-        return Err(PostieError::RecvError(format!(
+        return Err(PostieError::TransportIo(format!(
             "out-of-range HTTP status code: {status_code}"
         )));
     }
@@ -194,7 +194,7 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
             if name_bytes.is_empty()
                 || postie_hw::scan_any2(name_bytes, b' ', b'\t', 0) < name_bytes.len()
             {
-                return Err(PostieError::RecvError(
+                return Err(PostieError::TransportIo(
                     "invalid whitespace in HTTP header name".into(),
                 ));
             }
@@ -385,11 +385,7 @@ pub fn build_request_ex(
         }
     }
     if let Some(pa) = extras.proxy_auth {
-        let _ = write!(
-            buf,
-            "Proxy-Authorization: Basic {}\r\n",
-            strip_crlf_nul(pa)
-        );
+        let _ = write!(buf, "Proxy-Authorization: {}\r\n", strip_crlf_nul(pa));
     }
     if allow_auth && !has_auth {
         if let Some(ovr) = extras.auth_header_override {

@@ -1,42 +1,43 @@
-//! `-w` / `--write-out` formatter supporting curl's transfer variables and timing telemetry.
+//! `-w` / `--write-out` formatter supporting transfer metadata and timing templates.
 
 use std::fmt::Write as _;
 use std::io::Write;
 use std::time::Duration;
 
-/// Transfer telemetry captured for `-w` and `--stat`.
+/// Transfer telemetry captured for `-w` templates and `--stat` timing output.
 #[derive(Debug, Clone, Default)]
 pub struct TransferStats {
-    pub http_code: u16,
-    pub http_version: &'static str,
+    pub status_code: u16,
+    pub protocol_version: &'static str,
     pub scheme: &'static str,
-    pub size_download: u64,
-    pub size_header: u64,
-    pub size_upload: u64,
+    pub bytes_received: u64,
+    pub header_bytes: u64,
+    pub bytes_sent: u64,
     pub content_type: String,
-    pub url_effective: String,
+    pub final_url: String,
     pub redirect_url: String,
-    pub num_redirects: usize,
+    pub redirect_count: usize,
     pub remote_ip: String,
     pub remote_port: u16,
-    pub time_namelookup: Duration,
-    pub time_connect: Duration,
-    pub time_appconnect: Duration,
-    pub time_pretransfer: Duration,
-    pub time_starttransfer: Duration,
-    pub time_total: Duration,
+    pub dns_time: Duration,
+    pub connect_time: Duration,
+    pub tls_time: Duration,
+    pub pre_transfer_time: Duration,
+    pub ttfb: Duration,
+    pub total_time: Duration,
     pub trailers: Vec<(String, String)>,
     pub retry_after: Option<Duration>,
 }
 
 impl TransferStats {
+    /// Average download throughput in bytes per second over `total_time`.
     #[must_use]
-    pub fn speed_download(&self) -> f64 {
-        let secs = self.time_total.as_secs_f64();
+    pub fn download_bps(&self) -> f64 {
+        let secs = self.total_time.as_secs_f64();
         if secs <= 0.0 {
             0.0
         } else {
-            self.size_download as f64 / secs
+            self.bytes_received as f64 / secs
         }
     }
 }
@@ -58,7 +59,7 @@ pub fn format_write_out(
     res.stdout
 }
 
-/// Formats a `-w` template supporting `%{stderr}` / `%{stdout}` routing and core curl variables.
+/// Formats a `-w` template supporting `%{stderr}` / `%{stdout}` routing and transfer variables.
 pub fn format_write_out_streams(
     fmt: &str,
     stats: &TransferStats,
@@ -88,44 +89,44 @@ pub fn format_write_out_streams(
                         "stderr" => to_stderr = true,
                         "stdout" => to_stderr = false,
                         "http_code" | "response_code" => {
-                            let _ = write!(dst, "{:03}", stats.http_code);
+                            let _ = write!(dst, "{:03}", stats.status_code);
                         }
                         "http_version" => {
-                            dst.push_str(if stats.http_version.is_empty() {
+                            dst.push_str(if stats.protocol_version.is_empty() {
                                 "0"
                             } else {
-                                stats.http_version
+                                stats.protocol_version
                             });
                         }
                         "scheme" => dst.push_str(stats.scheme),
                         "size_download" => {
-                            let _ = write!(dst, "{}", stats.size_download);
+                            let _ = write!(dst, "{}", stats.bytes_received);
                         }
                         "size_header" => {
-                            let _ = write!(dst, "{}", stats.size_header);
+                            let _ = write!(dst, "{}", stats.header_bytes);
                         }
                         "size_upload" => {
-                            let _ = write!(dst, "{}", stats.size_upload);
+                            let _ = write!(dst, "{}", stats.bytes_sent);
                         }
                         "speed_download" => {
-                            let _ = write!(dst, "{:.0}", stats.speed_download());
+                            let _ = write!(dst, "{:.0}", stats.download_bps());
                         }
                         "content_type" => dst.push_str(&stats.content_type),
-                        "url_effective" => dst.push_str(&stats.url_effective),
+                        "url_effective" => dst.push_str(&stats.final_url),
                         "redirect_url" => dst.push_str(&stats.redirect_url),
                         "num_redirects" => {
-                            let _ = write!(dst, "{}", stats.num_redirects);
+                            let _ = write!(dst, "{}", stats.redirect_count);
                         }
                         "remote_ip" => dst.push_str(&stats.remote_ip),
                         "remote_port" => {
                             let _ = write!(dst, "{}", stats.remote_port);
                         }
-                        "time_namelookup" => fmt_dur(dst, stats.time_namelookup),
-                        "time_connect" => fmt_dur(dst, stats.time_connect),
-                        "time_appconnect" => fmt_dur(dst, stats.time_appconnect),
-                        "time_pretransfer" => fmt_dur(dst, stats.time_pretransfer),
-                        "time_starttransfer" => fmt_dur(dst, stats.time_starttransfer),
-                        "time_total" => fmt_dur(dst, stats.time_total),
+                        "time_namelookup" => fmt_dur(dst, stats.dns_time),
+                        "time_connect" => fmt_dur(dst, stats.connect_time),
+                        "time_appconnect" => fmt_dur(dst, stats.tls_time),
+                        "time_pretransfer" => fmt_dur(dst, stats.pre_transfer_time),
+                        "time_starttransfer" => fmt_dur(dst, stats.ttfb),
+                        "time_total" => fmt_dur(dst, stats.total_time),
                         unknown => {
                             if let Some(err) = warn_stderr.as_deref_mut() {
                                 let _ = writeln!(
@@ -193,23 +194,23 @@ mod tests {
     #[test]
     fn formats_known_vars_and_escapes() {
         let stats = TransferStats {
-            http_code: 200,
-            http_version: "2",
+            status_code: 200,
+            protocol_version: "2",
             scheme: "https",
-            size_download: 42,
-            size_header: 120,
-            size_upload: 10,
+            bytes_received: 42,
+            header_bytes: 120,
+            bytes_sent: 10,
             content_type: "text/plain".into(),
-            url_effective: "https://example.test/ok".into(),
+            final_url: "https://example.test/ok".into(),
             remote_ip: "127.0.0.1".into(),
             remote_port: 443,
-            num_redirects: 1,
-            time_namelookup: Duration::from_micros(100),
-            time_connect: Duration::from_micros(200),
-            time_appconnect: Duration::from_micros(500),
-            time_pretransfer: Duration::from_micros(520),
-            time_starttransfer: Duration::from_micros(900),
-            time_total: Duration::new(1, 23_456_000),
+            redirect_count: 1,
+            dns_time: Duration::from_micros(100),
+            connect_time: Duration::from_micros(200),
+            tls_time: Duration::from_micros(500),
+            pre_transfer_time: Duration::from_micros(520),
+            ttfb: Duration::from_micros(900),
+            total_time: Duration::new(1, 23_456_000),
             ..TransferStats::default()
         };
         let mut warn = None;

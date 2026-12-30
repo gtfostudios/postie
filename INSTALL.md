@@ -67,7 +67,7 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
 
 ## Private CA Bundles
 
-`postie` embeds Mozilla root certificates via `webpki-roots` so it starts without reading `/etc/ssl/certs`. To trust a corporate or local CA, pass `--cacert /path/to/ca.pem` or export `CURL_CA_BUNDLE` / `SSL_CERT_FILE`.
+`postie` embeds Mozilla root certificates via `webpki-roots` so it starts without reading `/etc/ssl/certs`. To trust a corporate or local CA, pass `--cacert /path/to/ca.pem` or export `POSTIE_CA_BUNDLE` / `SSL_CERT_FILE`.
 
 ## Upgrading and Rollback
 

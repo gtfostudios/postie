@@ -36,11 +36,11 @@ impl Url {
     /// Parses an HTTP or HTTPS URL, defaulting to `http://` when no scheme is supplied.
     ///
     /// # Errors
-    /// Returns [`PostieError::UnsupportedProtocol`] for non-HTTP(S) schemes and
-    /// [`PostieError::UrlMalformat`] for malformed URLs.
+    /// Returns [`PostieError::UnsupportedScheme`] for non-HTTP(S) schemes and
+    /// [`PostieError::InvalidUrl`] for malformed URLs.
     pub fn parse(raw: &str) -> Result<Self, PostieError> {
         if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "empty or control character".into(),
             ));
         }
@@ -50,7 +50,7 @@ impl Url {
             Some(idx) => {
                 let s = raw[..idx].to_ascii_lowercase();
                 if s != "http" && s != "https" {
-                    return Err(PostieError::UnsupportedProtocol(s));
+                    return Err(PostieError::UnsupportedScheme(s));
                 }
                 (s, &raw[idx + 3..])
             }
@@ -65,7 +65,7 @@ impl Url {
                         && (colon + 1 == raw.len()
                             || !raw[colon + 1..].bytes().take(1).all(|b| b.is_ascii_digit()))
                     {
-                        return Err(PostieError::UnsupportedProtocol(
+                        return Err(PostieError::UnsupportedScheme(
                             prefix.to_ascii_lowercase(),
                         ));
                     }
@@ -182,12 +182,12 @@ impl Url {
     /// Resolves a redirect `Location` header relative to this URL.
     ///
     /// # Errors
-    /// Returns [`PostieError::UnsupportedProtocol`] or [`PostieError::UrlMalformat`]
+    /// Returns [`PostieError::UnsupportedScheme`] or [`PostieError::InvalidUrl`]
     /// if the resolved target is invalid or not HTTP(S).
     pub fn resolve_location(&self, location: &str) -> Result<Self, PostieError> {
         let loc = location.trim();
         if loc.is_empty() || loc.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "empty or invalid control char in Location header".into(),
             ));
         }
@@ -238,16 +238,16 @@ impl Url {
 
 fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), PostieError> {
     if hostport.is_empty() {
-        return Err(PostieError::UrlMalformat("missing host".into()));
+        return Err(PostieError::InvalidUrl("missing host".into()));
     }
 
     if let Some(rest) = hostport.strip_prefix('[') {
         let close = rest
             .find(']')
-            .ok_or_else(|| PostieError::UrlMalformat("unclosed IPv6 bracket".into()))?;
+            .ok_or_else(|| PostieError::InvalidUrl("unclosed IPv6 bracket".into()))?;
         let host = &rest[..close];
         if host.is_empty() {
-            return Err(PostieError::UrlMalformat("empty IPv6 host".into()));
+            return Err(PostieError::InvalidUrl("empty IPv6 host".into()));
         }
         let after = &rest[close + 1..];
         let port = if after.is_empty() {
@@ -255,7 +255,7 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), P
         } else if let Some(port_str) = after.strip_prefix(':') {
             parse_port(port_str)?
         } else {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "trailing characters after IPv6".into(),
             ));
         };
@@ -267,7 +267,7 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), P
             let host = &hostport[..idx];
             let port_str = &hostport[idx + 1..];
             if host.is_empty() || host.contains(':') {
-                return Err(PostieError::UrlMalformat("invalid host/port syntax".into()));
+                return Err(PostieError::InvalidUrl("invalid host/port syntax".into()));
             }
             let port = parse_port(port_str)?;
             Ok((host.to_string(), port))
@@ -278,13 +278,13 @@ fn parse_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), P
 
 fn parse_port(s: &str) -> Result<u16, PostieError> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(PostieError::UrlMalformat(format!("invalid port: {s}")));
+        return Err(PostieError::InvalidUrl(format!("invalid port: {s}")));
     }
     let port: u16 = s
         .parse()
-        .map_err(|_| PostieError::UrlMalformat(format!("invalid port: {s}")))?;
+        .map_err(|_| PostieError::InvalidUrl(format!("invalid port: {s}")))?;
     if port == 0 {
-        return Err(PostieError::UrlMalformat("port 0 is invalid".into()));
+        return Err(PostieError::InvalidUrl("port 0 is invalid".into()));
     }
     Ok(port)
 }
@@ -346,15 +346,15 @@ mod tests {
     fn reject_unsupported_and_malformed() {
         assert!(matches!(
             Url::parse("ftp://example.com"),
-            Err(PostieError::UnsupportedProtocol(_))
+            Err(PostieError::UnsupportedScheme(_))
         ));
         assert!(matches!(
             Url::parse("http://example.com:abc/"),
-            Err(PostieError::UrlMalformat(_))
+            Err(PostieError::InvalidUrl(_))
         ));
         assert!(matches!(
             Url::parse("http:///nohost"),
-            Err(PostieError::UrlMalformat(_))
+            Err(PostieError::InvalidUrl(_))
         ));
     }
 

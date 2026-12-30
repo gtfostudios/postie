@@ -214,21 +214,46 @@ pub fn execute_with_sink<W: TransferSink, E: Write>(
             resume_offset,
             &mut session_cache,
         );
-        stats.time_total = start.elapsed();
+        stats.total_time = start.elapsed();
 
-        let retryable_err = matches!(
-            &res,
-            Err(PostieError::CouldntConnect(_)
-                | PostieError::OperationTimedOut(_)
-                | PostieError::GotNothing
-                | PostieError::RecvError(_))
-        ) || matches!(
-            &res,
-            Err(PostieError::HttpReturnedError(code))
-                if matches!(*code, 408 | 429 | 500 | 502 | 503 | 504)
-        );
-        let retryable_status =
-            res.is_ok() && matches!(stats.http_code, 408 | 429 | 500 | 502 | 503 | 504);
+        let retryable_err = if config.retry_all_errors {
+            matches!(
+                &res,
+                Err(PostieError::DnsFailed(_)
+                    | PostieError::ConnectFailed(_)
+                    | PostieError::ConnectRefused(_)
+                    | PostieError::Http2Protocol(_)
+                    | PostieError::Http2Stream(_)
+                    | PostieError::HttpStatus(_)
+                    | PostieError::Timeout(_)
+                    | PostieError::RangeUnsatisfiable(_)
+                    | PostieError::TlsHandshake(_)
+                    | PostieError::RedirectLimit(_)
+                    | PostieError::EmptyResponse
+                    | PostieError::TransportIo(_)
+                    | PostieError::TlsVerify(_)
+                    | PostieError::Decompression(_))
+            )
+        } else {
+            matches!(
+                &res,
+                Err(PostieError::ConnectFailed(_)
+                    | PostieError::Timeout(_)
+                    | PostieError::EmptyResponse
+                    | PostieError::TransportIo(_))
+            ) || (config.retry_connrefused && matches!(&res, Err(PostieError::ConnectRefused(_))))
+                || matches!(
+                    &res,
+                    Err(PostieError::HttpStatus(code))
+                        if matches!(*code, 408 | 429 | 500 | 502 | 503 | 504)
+                )
+        };
+        let retryable_status = res.is_ok()
+            && if config.retry_all_errors {
+                stats.status_code >= 400
+            } else {
+                matches!(stats.status_code, 408 | 429 | 500 | 502 | 503 | 504)
+            };
 
         let should_retry = can_retry && (retryable_err || retryable_status);
         if !should_retry {
@@ -248,7 +273,7 @@ pub fn execute_with_sink<W: TransferSink, E: Write>(
             }
             if let Err(e) = out.reset_for_retry() {
                 let err =
-                    PostieError::WriteError(format!("failed resetting output for retry: {e}"));
+                    PostieError::OutputWrite(format!("failed resetting output for retry: {e}"));
                 return (Err(err), stats);
             }
         }
@@ -265,7 +290,7 @@ pub fn execute_with_sink<W: TransferSink, E: Write>(
             let elapsed = start.elapsed();
             if elapsed >= max_t {
                 return (
-                    Err(PostieError::OperationTimedOut(
+                    Err(PostieError::Timeout(
                         "max-time reached before retry".into(),
                     )),
                     stats,
@@ -310,9 +335,9 @@ fn execute_once<W: TransferSink, E: Write>(
     let mut body_stripped_on_redirect = false;
 
     if let Some(len) = upload_stream_len {
-        stats.size_upload = len;
+        stats.bytes_sent = len;
     } else if let Some(b) = &body {
-        stats.size_upload = b.len() as u64;
+        stats.bytes_sent = b.len() as u64;
     }
 
     let resolved_creds = resolve_credentials(config, &initial_url)?;
@@ -340,7 +365,7 @@ fn execute_once<W: TransferSink, E: Write>(
         Some("-") | None => None,
         Some(path) => Some(
             File::create(path)
-                .map_err(|e| PostieError::WriteError(format!("cannot create {path}: {e}")))?,
+                .map_err(|e| PostieError::OutputWrite(format!("cannot create {path}: {e}")))?,
         ),
     };
     let dump_to_stdout = config.dump_header.as_deref() == Some("-");
@@ -351,6 +376,8 @@ fn execute_once<W: TransferSink, E: Write>(
     let mut redirects = 0usize;
     let mut digest_retried = false;
     let mut digest_auth_header: Option<String> = None;
+    let mut proxy_digest_retried = false;
+    let mut proxy_digest_header: Option<String> = None;
     let mut reusable_conn: Option<ReusableConn> = None;
     let decode_limits = encoding::default_decode_limits();
 
@@ -360,8 +387,8 @@ fn execute_once<W: TransferSink, E: Write>(
         } else {
             "http"
         };
-        stats.url_effective = current_url.as_effective_string();
-        stats.num_redirects = redirects;
+        stats.final_url = current_url.as_effective_string();
+        stats.redirect_count = redirects;
         let allow_auth = initial_url.same_origin(&current_url);
         let cookie_hdr = cookie_jar.cookie_header(&current_url);
 
@@ -374,8 +401,14 @@ fn execute_once<W: TransferSink, E: Write>(
         let http_proxy_forward = active_proxy
             .as_ref()
             .is_some_and(|p| p.uses_http_forwarding(current_url.is_https()));
-        let proxy_auth_b64 = if http_proxy_forward {
-            active_proxy.as_ref().and_then(ProxyConfig::basic_auth_b64)
+        let proxy_auth_header = if http_proxy_forward {
+            if let Some(ref dig) = proxy_digest_header {
+                Some(dig.clone())
+            } else if config.proxy_digest {
+                None
+            } else {
+                active_proxy.as_ref().and_then(ProxyConfig::basic_auth_header)
+            }
         } else {
             None
         };
@@ -405,13 +438,13 @@ fn execute_once<W: TransferSink, E: Write>(
             }
         };
 
-        stats.time_pretransfer = start.elapsed();
+        stats.pre_transfer_time = start.elapsed();
         let use_h2 = h2_state_opt.is_some();
 
         // 3. Dispatch HTTP/2 or HTTP/1.x transfer.
         if use_h2 {
             let mut h2_state = h2_state_opt.take().unwrap_or_default();
-            stats.http_version = "2";
+            stats.protocol_version = "2";
             let is_head = method == "HEAD" || config.head_only;
             let mut redirect_loc: Option<String> = None;
             let mut body_out_status: Option<u16> = None;
@@ -455,7 +488,7 @@ fn execute_once<W: TransferSink, E: Write>(
             let mut upload_file =
                 if let Some(ref path) = upload_stream_path {
                     Some(File::open(path).map_err(|e| {
-                        PostieError::ReadFileError(format!("cannot open {path}: {e}"))
+                        PostieError::InputRead(format!("cannot open {path}: {e}"))
                     })?)
                 } else {
                     None
@@ -488,9 +521,9 @@ fn execute_once<W: TransferSink, E: Write>(
                 },
                 |event| match event {
                     h2::H2Event::Headers(head) => {
-                        stats.time_starttransfer = start.elapsed();
-                        stats.http_code = head.status_code;
-                        stats.size_header = head.raw_header_bytes;
+                        stats.ttfb = start.elapsed();
+                        stats.status_code = head.status_code;
+                        stats.header_bytes = head.raw_header_bytes;
                         if let Some(ct) = head.header("content-type") {
                             stats.content_type = ct.to_string();
                         }
@@ -549,7 +582,7 @@ fn execute_once<W: TransferSink, E: Write>(
                                 if let Some(w) = raw_out.as_deref_mut() {
                                     if config.include_headers {
                                         w.write_all(&raw_hdrs)
-                                            .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                                            .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
                                     }
                                     dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
                                 }
@@ -579,20 +612,23 @@ fn execute_once<W: TransferSink, E: Write>(
                         }
 
                         body_out_status = Some(head.status_code);
-                        if suppress_retryable_body
-                            && matches!(head.status_code, 408 | 429 | 500 | 502 | 503 | 504)
-                        {
+                        let is_retryable_h2_status = if config.retry_all_errors {
+                            head.status_code >= 400
+                        } else {
+                            matches!(head.status_code, 408 | 429 | 500 | 502 | 503 | 504)
+                        };
+                        if suppress_retryable_body && is_retryable_h2_status {
                             return Ok(false);
                         }
                         if config.fail_on_error && head.status_code >= 400 {
-                            return Err(PostieError::HttpReturnedError(head.status_code));
+                            return Err(PostieError::HttpStatus(head.status_code));
                         }
 
                         if let Some(w) = raw_out.as_deref_mut() {
                             dump_headers_opt(&raw_hdrs, &mut dump_file, dump_to_stdout, w)?;
                             if config.include_headers || config.head_only {
                                 w.write_all(&raw_hdrs)
-                                    .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                                    .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
                             }
                         }
                         if is_head || head.status_code == 204 || head.status_code == 304 {
@@ -636,9 +672,9 @@ fn execute_once<W: TransferSink, E: Write>(
                     if reused_conn
                         && matches!(
                             e,
-                            PostieError::GotNothing
-                                | PostieError::Http2Error(_)
-                                | PostieError::RecvError(_)
+                            PostieError::EmptyResponse
+                                | PostieError::Http2Protocol(_)
+                                | PostieError::TransportIo(_)
                         )
                         && !sink_started
                     {
@@ -651,7 +687,7 @@ fn execute_once<W: TransferSink, E: Write>(
                     return Err(e);
                 }
             };
-            stats.size_download = body_bytes;
+            stats.bytes_received = body_bytes;
 
             if !head.trailers.is_empty() {
                 emit_trailers(
@@ -670,7 +706,7 @@ fn execute_once<W: TransferSink, E: Write>(
             }
 
             if config.digest_auth
-                && stats.http_code == 401
+                && stats.status_code == 401
                 && !digest_retried
                 && allow_auth
                 && !digest_challenge_hdrs.is_empty()
@@ -702,11 +738,11 @@ fn execute_once<W: TransferSink, E: Write>(
 
             if let Some(loc) = redirect_loc {
                 if redirects >= config.max_redirs {
-                    return Err(PostieError::TooManyRedirects(config.max_redirs));
+                    return Err(PostieError::RedirectLimit(config.max_redirs));
                 }
                 redirects += 1;
                 apply_redirect_method(
-                    stats.http_code,
+                    stats.status_code,
                     explicit_method,
                     &mut method,
                     &mut body,
@@ -732,7 +768,7 @@ fn execute_once<W: TransferSink, E: Write>(
                 cookie_jar.save_netscape(jar_path)?;
             }
             if config.fail_with_body && body_out_status.is_some_and(|s| s >= 400) {
-                return Err(PostieError::HttpReturnedError(stats.http_code));
+                return Err(PostieError::HttpStatus(stats.status_code));
             }
             return Ok(());
         }
@@ -752,9 +788,9 @@ fn execute_once<W: TransferSink, E: Write>(
         };
         let extras = RequestExtras {
             http10: config.http_version == HttpVersionPref::Http10,
-            keep_alive: config.follow_redirects || config.digest_auth,
+            keep_alive: config.follow_redirects || config.digest_auth || http_proxy_forward,
             request_target: req_target_owned.as_deref(),
-            proxy_auth: proxy_auth_b64.as_deref(),
+            proxy_auth: proxy_auth_header.as_deref(),
             user_agent: config.user_agent.as_deref(),
             referer: config.referer.as_deref(),
             accept_default: prepared.accept_default,
@@ -835,6 +871,10 @@ fn execute_once<W: TransferSink, E: Write>(
                 .headers_named("WWW-Authenticate")
                 .map(str::to_string)
                 .collect();
+            let proxy_auth: Vec<String> = parsed
+                .headers_named("Proxy-Authenticate")
+                .map(str::to_string)
+                .collect();
             let http_ver = if parsed.version == "1.0" {
                 "1.0"
             } else {
@@ -869,6 +909,7 @@ fn execute_once<W: TransferSink, E: Write>(
                 content_encodings,
                 retry_after,
                 www_auth,
+                proxy_auth,
             ));
         };
         let (
@@ -883,9 +924,10 @@ fn execute_once<W: TransferSink, E: Write>(
             content_encodings,
             retry_after,
             www_auth,
+            proxy_auth,
         ) = match read_res {
             Ok(tuple) => tuple,
-            Err(PostieError::GotNothing | PostieError::RecvError(_)) if reused_conn => {
+            Err(PostieError::EmptyResponse | PostieError::TransportIo(_)) if reused_conn => {
                 if config.verbose {
                     let _ = writeln!(
                         stderr,
@@ -897,14 +939,66 @@ fn execute_once<W: TransferSink, E: Write>(
             Err(e) => return Err(e),
         };
 
-        stats.http_code = status;
-        stats.http_version = http_ver;
-        stats.size_header = header_end as u64;
+        stats.status_code = status;
+        stats.protocol_version = http_ver;
+        stats.header_bytes = header_end as u64;
         stats.retry_after = retry_after;
         if let Some(ref loc) = location {
             stats.redirect_url = current_url
                 .resolve_location(loc)
                 .map_or_else(|_| loc.clone(), |u| u.as_effective_string());
+        }
+
+        // 5a. Handle RFC 7616 Proxy-Authenticate: Digest challenge on 407 (HTTP forwarding proxy).
+        if http_proxy_forward
+            && status == 407
+            && !proxy_digest_retried
+            && !proxy_auth.is_empty()
+        {
+            if let Some((p_user, p_pass)) =
+                active_proxy.as_ref().and_then(ProxyConfig::credentials)
+            {
+                let hdr_refs: Vec<&str> = proxy_auth.iter().map(String::as_str).collect();
+                if let Some(chal) = DigestChallenge::select_from_headers(hdr_refs) {
+                    let target_uri = current_url.as_effective_string();
+                    proxy_digest_header = Some(chal.authorization_header(
+                        p_user,
+                        p_pass,
+                        &method,
+                        &target_uri,
+                        1,
+                        &generate_cnonce(),
+                    ));
+                    proxy_digest_retried = true;
+                    io_buf.consume(header_end);
+                    if !should_close && method != "HEAD" {
+                        let mut sink = io::sink();
+                        let drained = if is_chunked {
+                            stream_chunked(&mut transport, &mut io_buf, &mut sink, deadline).is_ok()
+                        } else if let Some(expected) = content_length {
+                            expected <= 65_536
+                                && stream_fixed(
+                                    &mut transport,
+                                    &mut io_buf,
+                                    &mut sink,
+                                    expected,
+                                    deadline,
+                                )
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        if drained {
+                            reusable_conn = Some(ReusableConn {
+                                origin_url: current_url.clone(),
+                                transport,
+                                h2_state: None,
+                            });
+                        }
+                    }
+                    continue;
+                }
+            }
         }
 
         // 5b. Handle RFC 7616 HTTP Digest challenge on 401.
@@ -957,13 +1051,13 @@ fn execute_once<W: TransferSink, E: Write>(
             }
         }
 
-        // 6. Follow redirects (-L) with curl-compatible method switching and keep-alive reuse.
+        // 6. Follow redirects (-L) with RFC 9110 method switching and keep-alive reuse.
         if config.follow_redirects
             && matches!(status, 301 | 302 | 303 | 307 | 308)
             && location.is_some()
         {
             if redirects >= config.max_redirs {
-                return Err(PostieError::TooManyRedirects(config.max_redirs));
+                return Err(PostieError::RedirectLimit(config.max_redirs));
             }
             redirects += 1;
             let loc = location.unwrap_or_default();
@@ -973,7 +1067,7 @@ fn execute_once<W: TransferSink, E: Write>(
             let raw_hdr = &io_buf.filled()[..header_end];
             if config.include_headers {
                 out.write_all(raw_hdr)
-                    .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                    .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
             }
             dump_headers_opt(raw_hdr, &mut dump_file, dump_to_stdout, out)?;
             io_buf.consume(header_end);
@@ -1022,19 +1116,24 @@ fn execute_once<W: TransferSink, E: Write>(
             }
         }
 
-        // 8. Suppress retryable 5xx/429/408 output before emitting headers or body.
-        if suppress_retryable_body && matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+        // 8. Suppress retryable error output before emitting headers or body.
+        let is_retryable_h1_status = if config.retry_all_errors {
+            status >= 400
+        } else {
+            matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+        };
+        if suppress_retryable_body && is_retryable_h1_status {
             return Ok(());
         }
         if config.fail_on_error && status >= 400 {
-            return Err(PostieError::HttpReturnedError(status));
+            return Err(PostieError::HttpStatus(status));
         }
 
         let raw_hdr = &io_buf.filled()[..header_end];
         dump_headers_opt(raw_hdr, &mut dump_file, dump_to_stdout, out)?;
         if config.include_headers || config.head_only {
             out.write_all(raw_hdr)
-                .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
         }
         io_buf.consume(header_end);
 
@@ -1044,7 +1143,7 @@ fn execute_once<W: TransferSink, E: Write>(
                 cookie_jar.save_netscape(jar_path)?;
             }
             if config.fail_with_body && status >= 400 {
-                return Err(PostieError::HttpReturnedError(status));
+                return Err(PostieError::HttpStatus(status));
             }
             return Ok(());
         }
@@ -1071,7 +1170,7 @@ fn execute_once<W: TransferSink, E: Write>(
             )
         };
         bw.finish()?;
-        stats.size_download = bytes;
+        stats.bytes_received = bytes;
 
         if !trailers.is_empty() {
             emit_trailers(
@@ -1089,7 +1188,7 @@ fn execute_once<W: TransferSink, E: Write>(
             cookie_jar.save_netscape(jar_path)?;
         }
         if config.fail_with_body && status >= 400 {
-            return Err(PostieError::HttpReturnedError(status));
+            return Err(PostieError::HttpStatus(status));
         }
         return Ok(());
     }
@@ -1106,21 +1205,21 @@ fn handle_resume_status<W: TransferSink>(
             if let Some(cr) = content_range {
                 let expected_prefix = format!("bytes {offset}-");
                 if !cr.trim().to_ascii_lowercase().starts_with(&expected_prefix) {
-                    return Err(PostieError::RangeError(format!(
+                    return Err(PostieError::RangeUnsatisfiable(format!(
                         "unexpected Content-Range '{cr}' for resume offset {offset}"
                     )));
                 }
             }
             if let Some(w) = out.as_deref_mut() {
                 w.prepare_resume_append(offset)
-                    .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                    .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
             }
             Ok(false)
         }
         200 => {
             if let Some(w) = out.as_deref_mut() {
                 w.prepare_truncate_restart()
-                    .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                    .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
             }
             Ok(false)
         }
@@ -1129,7 +1228,7 @@ fn handle_resume_status<W: TransferSink>(
             if content_range.is_some_and(|cr| cr.trim().eq_ignore_ascii_case(&expected_complete)) {
                 return Ok(true);
             }
-            Err(PostieError::RangeError(format!(
+            Err(PostieError::RangeUnsatisfiable(format!(
                 "HTTP 416 Range Not Satisfiable at offset {offset}"
             )))
         }
@@ -1155,7 +1254,7 @@ fn emit_trailers<W: Write, E: Write>(
     dump_headers_opt(&raw, dump_file, dump_to_stdout, out)?;
     if config.include_headers {
         out.write_all(&raw)
-            .map_err(|e| PostieError::WriteError(e.to_string()))?;
+            .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
     }
     Ok(())
 }
@@ -1184,10 +1283,10 @@ fn dump_headers_opt<W: Write>(
 ) -> Result<(), PostieError> {
     if let Some(f) = dump_file.as_mut() {
         f.write_all(raw)
-            .map_err(|e| PostieError::WriteError(e.to_string()))?;
+            .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
     } else if dump_to_stdout {
         out.write_all(raw)
-            .map_err(|e| PostieError::WriteError(e.to_string()))?;
+            .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
     }
     Ok(())
 }
@@ -1228,7 +1327,7 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
                     content_type,
                 } => {
                     let data = fs::read(path).map_err(|e| {
-                        PostieError::ReadFileError(format!("cannot read {path}: {e}"))
+                        PostieError::InputRead(format!("cannot read {path}: {e}"))
                     })?;
                     let ct = content_type
                         .as_deref()
@@ -1254,11 +1353,11 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
             let mut buf = Vec::new();
             io::stdin()
                 .read_to_end(&mut buf)
-                .map_err(|e| PostieError::ReadFileError(format!("failed reading stdin: {e}")))?;
+                .map_err(|e| PostieError::InputRead(format!("failed reading stdin: {e}")))?;
             body = Some(buf);
         } else {
             let meta = fs::metadata(path)
-                .map_err(|e| PostieError::ReadFileError(format!("cannot stat {path}: {e}")))?;
+                .map_err(|e| PostieError::InputRead(format!("cannot stat {path}: {e}")))?;
             upload_stream_path = Some(path.clone());
             upload_stream_len = Some(meta.len());
         }
@@ -1497,8 +1596,8 @@ fn open_transport<E: Write>(
     // 1. Proxy path (HTTP forwarding, HTTP/HTTPS CONNECT tunnel, or SOCKS5/SOCKS5H).
     if let Some(px) = proxy {
         let (mut tcp, peer) = px.connect_tcp(config.connect_timeout, deadline)?;
-        stats.time_namelookup = start.elapsed();
-        stats.time_connect = start.elapsed();
+        stats.dns_time = start.elapsed();
+        stats.connect_time = start.elapsed();
         stats.remote_ip = peer.ip().to_string();
         stats.remote_port = peer.port();
         if config.verbose {
@@ -1519,16 +1618,58 @@ fn open_transport<E: Write>(
                     let use_h2c = false;
                     return Ok((Transport::Plain(tcp), use_h2c));
                 }
-                crate::proxy::http_connect_tunnel_tcp(
+                let initial_auth = if config.proxy_digest {
+                    None
+                } else {
+                    px.basic_auth_header()
+                };
+                match crate::proxy::http_connect_tunnel_tcp(
                     &mut tcp,
                     url.socket_host(),
                     url.port,
-                    px.basic_auth_b64().as_deref(),
-                )?;
+                    initial_auth.as_deref(),
+                )? {
+                    crate::proxy::ConnectOutcome::Established => {}
+                    crate::proxy::ConnectOutcome::DigestChallenge(chal) => {
+                        let Some((p_user, p_pass)) = px.credentials() else {
+                            return Err(PostieError::ConnectFailed(
+                                "proxy CONNECT requires Digest credentials".into(),
+                            ));
+                        };
+                        let authority =
+                            crate::proxy::format_connect_authority(url.socket_host(), url.port);
+                        let digest_hdr = chal.authorization_header(
+                            p_user,
+                            p_pass,
+                            "CONNECT",
+                            &authority,
+                            1,
+                            &generate_cnonce(),
+                        );
+                        drop(tcp);
+                        let (mut retry_tcp, _) = px.connect_tcp(config.connect_timeout, deadline)?;
+                        let timeout = remaining_timeout(deadline)?;
+                        let _ = retry_tcp.set_read_timeout(timeout);
+                        let _ = retry_tcp.set_write_timeout(timeout);
+                        match crate::proxy::http_connect_tunnel_tcp(
+                            &mut retry_tcp,
+                            url.socket_host(),
+                            url.port,
+                            Some(&digest_hdr),
+                        )? {
+                            crate::proxy::ConnectOutcome::Established => tcp = retry_tcp,
+                            crate::proxy::ConnectOutcome::DigestChallenge(_) => {
+                                return Err(PostieError::ConnectFailed(
+                                    "proxy CONNECT Digest authentication rejected (HTTP 407)".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let tls_cfg = session_cache.get_or_build_tls(config)?;
                 let session =
                     tls::connect_tls_with_config(tcp, url.socket_host(), tls_cfg, deadline)?;
-                stats.time_appconnect = start.elapsed();
+                stats.tls_time = start.elapsed();
                 let use_h2 = session.negotiated_h2
                     || config.http_version == HttpVersionPref::Http2PriorKnowledge;
                 return Ok((Transport::Tls(session.stream), use_h2));
@@ -1539,15 +1680,64 @@ fn open_transport<E: Write>(
                     tls::connect_tls_with_config(tcp, &px.host, Arc::clone(&tls_cfg), deadline)?;
                 let mut inner = proxy_tls.stream;
                 if !url.is_https() {
-                    stats.time_appconnect = start.elapsed();
+                    stats.tls_time = start.elapsed();
                     return Ok((Transport::Tls(inner), false));
                 }
-                crate::proxy::http_connect_tunnel(
+                let initial_auth = if config.proxy_digest {
+                    None
+                } else {
+                    px.basic_auth_header()
+                };
+                match crate::proxy::http_connect_tunnel(
                     inner.as_mut(),
                     url.socket_host(),
                     url.port,
-                    px.basic_auth_b64().as_deref(),
-                )?;
+                    initial_auth.as_deref(),
+                )? {
+                    crate::proxy::ConnectOutcome::Established => {}
+                    crate::proxy::ConnectOutcome::DigestChallenge(chal) => {
+                        let Some((p_user, p_pass)) = px.credentials() else {
+                            return Err(PostieError::ConnectFailed(
+                                "proxy CONNECT requires Digest credentials".into(),
+                            ));
+                        };
+                        let authority =
+                            crate::proxy::format_connect_authority(url.socket_host(), url.port);
+                        let digest_hdr = chal.authorization_header(
+                            p_user,
+                            p_pass,
+                            "CONNECT",
+                            &authority,
+                            1,
+                            &generate_cnonce(),
+                        );
+                        drop(inner);
+                        let (retry_tcp, _) = px.connect_tcp(config.connect_timeout, deadline)?;
+                        let timeout = remaining_timeout(deadline)?;
+                        let _ = retry_tcp.set_read_timeout(timeout);
+                        let _ = retry_tcp.set_write_timeout(timeout);
+                        let mut retry_inner = tls::connect_tls_with_config(
+                            retry_tcp,
+                            &px.host,
+                            Arc::clone(&tls_cfg),
+                            deadline,
+                        )?
+                        .stream;
+                        match crate::proxy::http_connect_tunnel(
+                            retry_inner.as_mut(),
+                            url.socket_host(),
+                            url.port,
+                            Some(&digest_hdr),
+                        )? {
+                            crate::proxy::ConnectOutcome::Established => inner = retry_inner,
+                            crate::proxy::ConnectOutcome::DigestChallenge(_) => {
+                                return Err(PostieError::ConnectFailed(
+                                    "proxy CONNECT Digest authentication rejected (HTTP 407)".into(),
+                                ));
+                            }
+                        }
+                    }
+                }
                 let target_session = tls::connect_tls_stream_with_config(
                     inner,
                     url.socket_host(),
@@ -1558,7 +1748,7 @@ fn open_transport<E: Write>(
                         let _ = s.sock.set_write_timeout(t);
                     },
                 )?;
-                stats.time_appconnect = start.elapsed();
+                stats.tls_time = start.elapsed();
                 let use_h2 = target_session.negotiated_h2
                     || config.http_version == HttpVersionPref::Http2PriorKnowledge;
                 return Ok((Transport::TlsOverTls(target_session.stream), use_h2));
@@ -1579,7 +1769,7 @@ fn open_transport<E: Write>(
                 let tls_cfg = session_cache.get_or_build_tls(config)?;
                 let session =
                     tls::connect_tls_with_config(tcp, url.socket_host(), tls_cfg, deadline)?;
-                stats.time_appconnect = start.elapsed();
+                stats.tls_time = start.elapsed();
                 let use_h2 = session.negotiated_h2
                     || config.http_version == HttpVersionPref::Http2PriorKnowledge;
                 return Ok((Transport::Tls(session.stream), use_h2));
@@ -1589,7 +1779,7 @@ fn open_transport<E: Write>(
 
     // 2. Direct path: --resolve or system DNS, followed by Happy Eyeballs v2 (RFC 8305).
     let addrs = resolve_addrs(config, url)?;
-    stats.time_namelookup = start.elapsed();
+    stats.dns_time = start.elapsed();
 
     if config.verbose {
         let _ = writeln!(
@@ -1600,7 +1790,7 @@ fn open_transport<E: Write>(
     }
 
     let (tcp, peer) = eyeballs::connect_happy_eyeballs(&addrs, config.connect_timeout, deadline)?;
-    stats.time_connect = start.elapsed();
+    stats.connect_time = start.elapsed();
     stats.remote_ip = peer.ip().to_string();
     stats.remote_port = peer.port();
 
@@ -1616,7 +1806,7 @@ fn open_transport<E: Write>(
 
     let tls_cfg = session_cache.get_or_build_tls(config)?;
     let session = tls::connect_tls_with_config(tcp, url.socket_host(), tls_cfg, deadline)?;
-    stats.time_appconnect = start.elapsed();
+    stats.tls_time = start.elapsed();
     let use_h2 =
         session.negotiated_h2 || config.http_version == HttpVersionPref::Http2PriorKnowledge;
     if config.verbose {
@@ -1644,11 +1834,11 @@ fn resolve_addrs(config: &Config, url: &Url) -> Result<Vec<SocketAddr>, PostieEr
 
     let addrs: Vec<SocketAddr> = (url.socket_host(), url.port)
         .to_socket_addrs()
-        .map_err(|_| PostieError::CouldntResolveHost(url.host.clone()))?
+        .map_err(|_| PostieError::DnsFailed(url.host.clone()))?
         .filter(|sa| matches_ip_version(sa.ip(), config.ip_version))
         .collect();
     if addrs.is_empty() {
-        return Err(PostieError::CouldntResolveHost(url.host.clone()));
+        return Err(PostieError::DnsFailed(url.host.clone()));
     }
     Ok(addrs)
 }
@@ -1666,7 +1856,7 @@ fn remaining_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, Post
         Some(dl) => {
             let now = Instant::now();
             if now >= dl {
-                Err(PostieError::OperationTimedOut("deadline reached".into()))
+                Err(PostieError::Timeout("deadline reached".into()))
             } else {
                 Ok(Some(dl - now))
             }
@@ -1686,7 +1876,7 @@ fn throttled_timeout(
     };
     let now = Instant::now();
     if now >= dl {
-        return Err(PostieError::OperationTimedOut("deadline reached".into()));
+        return Err(PostieError::Timeout("deadline reached".into()));
     }
     let rem = dl - now;
     let should_update = match *last_applied {
@@ -1729,7 +1919,7 @@ fn write_all_deadline_throttled(
         }
         match stream.write(data) {
             Ok(0) => {
-                return Err(PostieError::RecvError(
+                return Err(PostieError::TransportIo(
                     "connection closed during send".into(),
                 ));
             }
@@ -1741,9 +1931,9 @@ fn write_all_deadline_throttled(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut("send timed out".into()));
+                return Err(PostieError::Timeout("send timed out".into()));
             }
-            Err(e) => return Err(PostieError::RecvError(e.to_string())),
+            Err(e) => return Err(PostieError::TransportIo(e.to_string())),
         }
     }
     Ok(())
@@ -1755,13 +1945,13 @@ fn stream_file_upload(
     deadline: Option<Instant>,
 ) -> Result<(), PostieError> {
     let mut file = File::open(path)
-        .map_err(|e| PostieError::ReadFileError(format!("cannot open {path}: {e}")))?;
+        .map_err(|e| PostieError::InputRead(format!("cannot open {path}: {e}")))?;
     let mut buf = [0u8; 64 * 1024];
     let mut last_applied = None;
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| PostieError::ReadFileError(format!("failed reading {path}: {e}")))?;
+            .map_err(|e| PostieError::InputRead(format!("failed reading {path}: {e}")))?;
         if n == 0 {
             break;
         }
@@ -1791,9 +1981,9 @@ fn read_more_deadline(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut("receive timed out".into()));
+                return Err(PostieError::Timeout("receive timed out".into()));
             }
-            Err(e) => return Err(PostieError::RecvError(e.to_string())),
+            Err(e) => return Err(PostieError::TransportIo(e.to_string())),
         }
     }
 }
@@ -1812,7 +2002,7 @@ fn read_headers(
         let filled = io_buf.filled();
         if let Some(rel_end) = find_header_end(&filled[scan_from..]) {
             if !recorded_ttfb {
-                stats.time_starttransfer = start.elapsed();
+                stats.ttfb = start.elapsed();
             }
             return Ok(scan_from + rel_end);
         }
@@ -1820,14 +2010,14 @@ fn read_headers(
         scan_from = filled.len().saturating_sub(3);
         let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, true)?;
         if n > 0 && !recorded_ttfb {
-            stats.time_starttransfer = start.elapsed();
+            stats.ttfb = start.elapsed();
             recorded_ttfb = true;
         }
         if n == 0 {
             if io_buf.filled().is_empty() {
-                return Err(PostieError::GotNothing);
+                return Err(PostieError::EmptyResponse);
             }
-            return Err(PostieError::RecvError(
+            return Err(PostieError::TransportIo(
                 "header block exceeds limit or connection closed early".into(),
             ));
         }
@@ -1855,7 +2045,7 @@ fn stream_chunked<W: Write>(
             if decoder.is_done() {
                 return Ok(decoder.decoded_bytes());
             }
-            return Err(PostieError::RecvError(
+            return Err(PostieError::TransportIo(
                 "premature EOF in chunked body".into(),
             ));
         }
@@ -1915,7 +2105,7 @@ fn stream_chunked_bw<W: Write>(
             if decoder.is_done() {
                 return Ok((decoder.decoded_bytes(), decoder.take_trailers()));
             }
-            return Err(PostieError::RecvError(
+            return Err(PostieError::TransportIo(
                 "premature EOF in chunked body".into(),
             ));
         }
@@ -1955,7 +2145,7 @@ fn stream_fixed_bw<W: Write>(
         }
         let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, false)?;
         if n == 0 {
-            return Err(PostieError::RecvError(
+            return Err(PostieError::TransportIo(
                 "premature EOF before Content-Length".into(),
             ));
         }

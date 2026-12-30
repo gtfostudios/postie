@@ -1095,3 +1095,250 @@ fn digest_auth_http1_and_h2_plus_netrc() {
     // Clean up unused dummy listener warning
     thread::sleep(Duration::from_millis(1));
 }
+
+#[test]
+fn proxy_authenticate_digest_forwarding_and_connect_tunnel() {
+    // 1. HTTP forwarding proxy with 407 Proxy-Authenticate: Digest (and --proxy-digest skips Basic probe).
+    let px1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let px1_addr = px1.local_addr().unwrap();
+    let h1 = thread::spawn(move || {
+        let (mut s, _) = px1.accept().unwrap();
+        let req1 = String::from_utf8_lossy(&read_http_request(&mut s)).into_owned();
+        assert!(
+            !req1.contains("Proxy-Authorization:"),
+            "expected no proactive Basic auth with --proxy-digest: {req1}"
+        );
+        s.write_all(
+            b"HTTP/1.1 407 Proxy Auth Required\r\n\
+              Proxy-Authenticate: Digest realm=\"px\", nonce=\"n1\", algorithm=SHA-256, qop=\"auth\"\r\n\
+              Content-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        let req2 = String::from_utf8_lossy(&read_http_request(&mut s)).into_owned();
+        assert!(
+            req2.contains("Proxy-Authorization: Digest ")
+                && req2.contains("username=\"pxuser\"")
+                && req2.contains("algorithm=SHA-256"),
+            "expected Digest Proxy-Authorization on retry: {req2}"
+        );
+        s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npx-fwd-ok")
+            .unwrap();
+    });
+
+    let o1 = postie_cmd()
+        .args([
+            "-sS",
+            "-x",
+            &format!("http://{px1_addr}"),
+            "--proxy-user",
+            "pxuser:pxpass",
+            "--proxy-digest",
+            "http://example.test/px-digest",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o1.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert_eq!(o1.stdout, b"px-fwd-ok");
+    h1.join().unwrap();
+
+    // 2. HTTP CONNECT tunnel with 407 Proxy-Authenticate: Digest + POSTIE_CA_BUNDLE verification.
+    let ca = TestCa::new();
+    let (leaf_der, _, _, leaf_key) = ca.sign_leaf("pxtun.test");
+    let provider = postie::tls::default_crypto_provider();
+    let tls_cfg = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_der], leaf_key)
+            .unwrap(),
+    );
+    let ca_file = tempfile::NamedTempFile::new().unwrap();
+    fs::write(ca_file.path(), &ca.ca_cert_pem).unwrap();
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin_addr = origin.local_addr().unwrap();
+    let origin_h = thread::spawn(move || {
+        let (tcp, _) = origin.accept().unwrap();
+        let conn = ServerConnection::new(tls_cfg).unwrap();
+        let mut tls = StreamOwned::new(conn, tcp);
+        let _ = read_http_request(&mut tls);
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npx-tun-ok")
+            .unwrap();
+        let _ = tls.flush();
+    });
+
+    let px2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let px2_addr = px2.local_addr().unwrap();
+    let px2_h = thread::spawn(move || {
+        // First CONNECT rejected with 407 Digest challenge.
+        let (mut c1, _) = px2.accept().unwrap();
+        let r1 = String::from_utf8_lossy(&read_http_request(&mut c1)).into_owned();
+        assert!(r1.starts_with("CONNECT pxtun.test:"));
+        assert!(!r1.contains("Proxy-Authorization:"));
+        c1.write_all(
+            b"HTTP/1.1 407 Proxy Auth Required\r\n\
+              Proxy-Authenticate: Digest realm=\"tun\", nonce=\"n2\", algorithm=SHA-256, qop=\"auth\"\r\n\
+              Content-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        drop(c1);
+
+        // Second CONNECT carries Digest Proxy-Authorization and establishes tunnel.
+        let (mut c2, _) = px2.accept().unwrap();
+        let r2 = String::from_utf8_lossy(&read_http_request(&mut c2)).into_owned();
+        assert!(
+            r2.contains("Proxy-Authorization: Digest ")
+                && r2.contains("username=\"tunuser\"")
+                && r2.contains("algorithm=SHA-256"),
+            "expected CONNECT Digest auth: {r2}"
+        );
+        c2.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .unwrap();
+        let mut up = TcpStream::connect(origin_addr).unwrap();
+        let mut c2_r = c2.try_clone().unwrap();
+        let mut up_w = up.try_clone().unwrap();
+        let t1 = thread::spawn(move || {
+            let _ = std::io::copy(&mut c2_r, &mut up_w);
+            let _ = up_w.shutdown(std::net::Shutdown::Write);
+        });
+        let _ = std::io::copy(&mut up, &mut c2);
+        let _ = c2.shutdown(std::net::Shutdown::Write);
+        let _ = t1.join();
+    });
+
+    let o2 = postie_cmd()
+        .env("POSTIE_CA_BUNDLE", ca_file.path())
+        .args([
+            "-sS",
+            "-x",
+            &format!("http://{px2_addr}"),
+            "--proxy-user",
+            "tunuser:tunpass",
+            "--proxy-digest",
+            &format!("https://pxtun.test:{}/hello", origin_addr.port()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    assert_eq!(o2.stdout, b"px-tun-ok");
+    px2_h.join().unwrap();
+    origin_h.join().unwrap();
+}
+
+#[test]
+fn retry_connrefused_and_retry_all_errors() {
+    // 1. Plain --retry does NOT retry ECONNREFUSED (exits 7 immediately).
+    let closed_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let t0 = std::time::Instant::now();
+    let o1 = postie_cmd()
+        .args([
+            "-s",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "2",
+            &format!("http://127.0.0.1:{closed_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o1.status.code(), Some(7));
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "plain --retry should not sleep/retry on ECONNREFUSED"
+    );
+
+    // 2. --retry-connrefused retries ECONNREFUSED until listener comes up.
+    let retry_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let delayed_srv = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        let l = TcpListener::bind(("127.0.0.1", retry_port)).unwrap();
+        let (mut s, _) = l.accept().unwrap();
+        let _ = read_http_request(&mut s);
+        s.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nrefused-recovered",
+        )
+        .unwrap();
+    });
+    let o2 = postie_cmd()
+        .args([
+            "-sS",
+            "--retry",
+            "5",
+            "--retry-delay",
+            "0.05",
+            "--retry-connrefused",
+            &format!("http://127.0.0.1:{retry_port}/"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o2.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+    assert_eq!(o2.stdout, b"refused-recovered");
+    delayed_srv.join().unwrap();
+
+    // 3. --retry-all-errors retries non-transient HTTP 404 -> 200 and suppresses the 404 body.
+    let l3 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a3 = l3.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let h3 = thread::spawn(move || {
+        for i in 0..2 {
+            let (mut s, _) = l3.accept().unwrap();
+            let _ = read_http_request(&mut s);
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            if i == 0 {
+                s.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing",
+                )
+                .unwrap();
+            } else {
+                s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nall-err-ok",
+                )
+                .unwrap();
+            }
+        }
+    });
+    let o3 = postie_cmd()
+        .args([
+            "-sS",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "0.05",
+            "--retry-all-errors",
+            &format!("http://{a3}/"),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o3.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
+    assert_eq!(o3.stdout, b"all-err-ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    h3.join().unwrap();
+}

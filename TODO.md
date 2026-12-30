@@ -10,11 +10,15 @@
 - `Retry-After` (delta-seconds & HTTP-date) with safe mid-body rewind/stdout protection, `-C -` auto-resume, RFC 6265bis cookies (`SameSite`, `__Host-`, `__Secure-`), HTTP Digest auth (`--digest`, SHA-256 & MD5), and `.netrc` (`-n` / `--netrc-file`).
 - Hardware-accelerated parsing and streaming pipeline: quarantined `postie-hw` SIMD crate (runtime-dispatched AVX2 / SSSE3 / SSE2 / NEON, `#![forbid(unsafe_code)]` preserved in `postie`), buffered HTTP/2 frame reader with 2 MiB stream / 4 MiB connection flow-control windows and throttled `-m` deadlines, 4-bit HPACK Huffman nibble DFA, and single-pass SIMD PEM Base64 decoding.
 - Optional post-quantum TLS provider feature flag (`--no-default-features --features aws-lc-rs`, enabling `rustls/prefer-post-quantum` `X25519MLKEM768` hybrid key exchange; `ring` remains the default for minimum binary size and fastest single-shot HTTPS startup).
+- `Proxy-Authenticate: Digest` support for both HTTP forwarding proxies and HTTP/HTTPS `CONNECT` tunnels (`--proxy-digest` + automatic `407` upgrade), plus `--retry-connrefused` and `--retry-all-errors`.
+- Independent internal API & terminal UX: `postie`-native error types/messages (`PostieError`), `TransferStats` field names, `POSTIE_CA_BUNDLE` / `SSL_CERT_FILE` CA override precedence, and original proportional `--stat` Gantt timing timeline.
 
 ## Planned
 
-- Prebuilt multi-arch Linux `.deb` and `.rpm` release artifacts.
-- `Proxy-Authenticate: Digest` support and `--retry-connrefused` / `--retry-all-errors` flags.
+- Pin `sqwsh` dependency to a released tag / crates.io version (replacing the local `../sqwsh` path dependency) before publishing `v0.2.0`.
+- Cut `v0.2.0` release (syncing `Cargo.toml`, `CHANGELOG.md`, and Windows `x86_64` benchmark numbers).
+- Prebuilt signed multi-arch Linux `.deb` and `.rpm` release artifacts (`x86_64` and `aarch64`).
+- Optional `postie`-native short `--write-out` aliases (such as `%{status}`, `%{dns_ms}`, `%{ttfb_ms}`) alongside the existing compatibility variables.
 
 ## Intentionally Out of Scope
 

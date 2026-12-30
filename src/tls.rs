@@ -85,11 +85,11 @@ fn default_roots() -> Arc<RootCertStore> {
 /// Parses PEM `CERTIFICATE` blocks using the crate's built-in Base64 decoder.
 ///
 /// # Errors
-/// Returns [`PostieError::PeerFailedVerification`] if the file cannot be read or
+/// Returns [`PostieError::TlsVerify`] if the file cannot be read or
 /// contains no valid PEM certificate blocks.
 pub fn load_pem_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, PostieError> {
     let raw = fs::read_to_string(path).map_err(|e| {
-        PostieError::PeerFailedVerification(format!("cannot read CA bundle {path}: {e}"))
+        PostieError::TlsVerify(format!("cannot read CA bundle {path}: {e}"))
     })?;
     parse_pem_certs_str(&raw, path)
 }
@@ -103,20 +103,20 @@ fn parse_pem_certs_str(raw: &str, path: &str) -> Result<Vec<CertificateDer<'stat
     while let Some(start) = rest.find(begin_marker) {
         let after_begin = &rest[start + begin_marker.len()..];
         let Some(end) = after_begin.find(end_marker) else {
-            return Err(PostieError::PeerFailedVerification(format!(
+            return Err(PostieError::TlsVerify(format!(
                 "unterminated PEM certificate block in {path}"
             )));
         };
         let b64 = &after_begin[..end];
         let der = base64::decode(b64.as_bytes()).map_err(|e| {
-            PostieError::PeerFailedVerification(format!("invalid PEM base64 in {path}: {e}"))
+            PostieError::TlsVerify(format!("invalid PEM base64 in {path}: {e}"))
         })?;
         certs.push(CertificateDer::from(der));
         rest = &after_begin[end + end_marker.len()..];
     }
 
     if certs.is_empty() {
-        return Err(PostieError::PeerFailedVerification(format!(
+        return Err(PostieError::TlsVerify(format!(
             "no PEM certificates found in {path}"
         )));
     }
@@ -126,11 +126,11 @@ fn parse_pem_certs_str(raw: &str, path: &str) -> Result<Vec<CertificateDer<'stat
 /// Parses a PEM private key (PKCS#8, PKCS#1 RSA, or SEC1 EC) from `path`.
 ///
 /// # Errors
-/// Returns [`PostieError::SslConnectError`] if the file cannot be read or contains no
+/// Returns [`PostieError::TlsHandshake`] if the file cannot be read or contains no
 /// recognized private key block.
 pub fn load_pem_private_key(path: &str) -> Result<PrivateKeyDer<'static>, PostieError> {
     let raw = fs::read_to_string(path)
-        .map_err(|e| PostieError::ReadFileError(format!("cannot read private key {path}: {e}")))?;
+        .map_err(|e| PostieError::InputRead(format!("cannot read private key {path}: {e}")))?;
     parse_pem_private_key_str(&raw, path)
 }
 
@@ -146,12 +146,12 @@ fn parse_pem_private_key_str(raw: &str, path: &str) -> Result<PrivateKeyDer<'sta
         if let Some(start) = raw.find(&begin) {
             let after = &raw[start + begin.len()..];
             let Some(end_idx) = after.find(&end) else {
-                return Err(PostieError::SslConnectError(format!(
+                return Err(PostieError::TlsHandshake(format!(
                     "unterminated PEM {label} block in {path}"
                 )));
             };
             let der = base64::decode(&after.as_bytes()[..end_idx]).map_err(|e| {
-                PostieError::SslConnectError(format!("invalid PEM key base64 in {path}: {e}"))
+                PostieError::TlsHandshake(format!("invalid PEM key base64 in {path}: {e}"))
             })?;
             return Ok(match kind {
                 "pk8" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
@@ -160,7 +160,7 @@ fn parse_pem_private_key_str(raw: &str, path: &str) -> Result<PrivateKeyDer<'sta
             });
         }
     }
-    Err(PostieError::SslConnectError(format!(
+    Err(PostieError::TlsHandshake(format!(
         "no PEM private key found in {path}"
     )))
 }
@@ -210,8 +210,8 @@ impl ServerCertVerifier for InsecureVerifier {
 /// When `cert` is supplied without `key`, looks for a private key block inside the `cert` file.
 ///
 /// # Errors
-/// Returns [`PostieError::PeerFailedVerification`], [`PostieError::ReadFileError`], or
-/// [`PostieError::SslConnectError`] on invalid CA bundles, client certificates, or keys.
+/// Returns [`PostieError::TlsVerify`], [`PostieError::InputRead`], or
+/// [`PostieError::TlsHandshake`] on invalid CA bundles, client certificates, or keys.
 pub fn build_client_config(
     insecure: bool,
     cacert: Option<&str>,
@@ -226,7 +226,7 @@ pub fn build_client_config(
             .supported_schemes();
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| PostieError::SslConnectError(e.to_string()))?
+            .map_err(|e| PostieError::TlsHandshake(e.to_string()))?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureVerifier { supported }))
     } else {
@@ -234,7 +234,7 @@ pub fn build_client_config(
             let mut store = RootCertStore::empty();
             store.add_parsable_certificates(load_pem_certs(path)?);
             Arc::new(store)
-        } else if let Some(env_path) = std::env::var_os("CURL_CA_BUNDLE")
+        } else if let Some(env_path) = std::env::var_os("POSTIE_CA_BUNDLE")
             .or_else(|| std::env::var_os("SSL_CERT_FILE"))
             .and_then(|s| s.into_string().ok())
             .filter(|s| !s.is_empty())
@@ -248,7 +248,7 @@ pub fn build_client_config(
 
         ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| PostieError::SslConnectError(e.to_string()))?
+            .map_err(|e| PostieError::TlsHandshake(e.to_string()))?
             .with_root_certificates(roots)
     };
 
@@ -261,7 +261,7 @@ pub fn build_client_config(
         };
         base_builder
             .with_client_auth_cert(certs, priv_key)
-            .map_err(|e| PostieError::SslConnectError(format!("invalid client cert/key: {e}")))?
+            .map_err(|e| PostieError::TlsHandshake(format!("invalid client cert/key: {e}")))?
     } else if key.is_some() {
         return Err(PostieError::Cli(
             "--key requires --cert to specify the client certificate".into(),
@@ -288,9 +288,9 @@ pub fn build_client_config(
 /// Prefer [`connect_tls_with_config`] to reuse session tickets across hops and retries.
 ///
 /// # Errors
-/// Maps certificate failures to [`PostieError::PeerFailedVerification`] (exit 60),
-/// timeouts to [`PostieError::OperationTimedOut`] (exit 28), and other TLS errors
-/// to [`PostieError::SslConnectError`] (exit 35).
+/// Maps certificate failures to [`PostieError::TlsVerify`] (exit 60),
+/// timeouts to [`PostieError::Timeout`] (exit 28), and other TLS errors
+/// to [`PostieError::TlsHandshake`] (exit 35).
 pub fn connect_tls(
     tcp: TcpStream,
     host: &str,
@@ -306,8 +306,8 @@ pub fn connect_tls(
 /// Completes a synchronous TLS handshake over `tcp` reusing a shared `Arc<ClientConfig>`.
 ///
 /// # Errors
-/// Returns [`PostieError::PeerFailedVerification`], [`PostieError::OperationTimedOut`],
-/// or [`PostieError::SslConnectError`].
+/// Returns [`PostieError::TlsVerify`], [`PostieError::Timeout`],
+/// or [`PostieError::TlsHandshake`].
 pub fn connect_tls_with_config(
     mut tcp: TcpStream,
     host: &str,
@@ -315,10 +315,10 @@ pub fn connect_tls_with_config(
     deadline: Option<Instant>,
 ) -> Result<TlsSession, PostieError> {
     let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-        PostieError::SslConnectError(format!("invalid TLS server name {host}: {e}"))
+        PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}"))
     })?;
     let mut conn = ClientConnection::new(config, server_name)
-        .map_err(|e| PostieError::SslConnectError(e.to_string()))?;
+        .map_err(|e| PostieError::TlsHandshake(e.to_string()))?;
 
     while conn.is_handshaking() {
         let timeout = remaining_timeout(deadline)?;
@@ -333,7 +333,7 @@ pub fn connect_tls_with_config(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut(
+                return Err(PostieError::Timeout(
                     "TLS handshake timed out".into(),
                 ));
             }
@@ -343,7 +343,7 @@ pub fn connect_tls_with_config(
                 {
                     return Err(map_rustls_error(rustls_err));
                 }
-                return Err(PostieError::SslConnectError(e.to_string()));
+                return Err(PostieError::TlsHandshake(e.to_string()));
             }
         }
     }
@@ -359,8 +359,8 @@ pub fn connect_tls_with_config(
 /// updating socket deadlines through `set_timeout`.
 ///
 /// # Errors
-/// Returns [`PostieError::PeerFailedVerification`], [`PostieError::OperationTimedOut`],
-/// or [`PostieError::SslConnectError`].
+/// Returns [`PostieError::TlsVerify`], [`PostieError::Timeout`],
+/// or [`PostieError::TlsHandshake`].
 pub fn connect_tls_stream_with_config<S, T>(
     mut inner: S,
     host: &str,
@@ -373,10 +373,10 @@ where
     T: FnMut(&S, Option<Duration>),
 {
     let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-        PostieError::SslConnectError(format!("invalid TLS server name {host}: {e}"))
+        PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}"))
     })?;
     let mut conn = ClientConnection::new(config, server_name)
-        .map_err(|e| PostieError::SslConnectError(e.to_string()))?;
+        .map_err(|e| PostieError::TlsHandshake(e.to_string()))?;
 
     while conn.is_handshaking() {
         let timeout = remaining_timeout(deadline)?;
@@ -390,7 +390,7 @@ where
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut(
+                return Err(PostieError::Timeout(
                     "TLS handshake timed out".into(),
                 ));
             }
@@ -400,7 +400,7 @@ where
                 {
                     return Err(map_rustls_error(rustls_err));
                 }
-                return Err(PostieError::SslConnectError(e.to_string()));
+                return Err(PostieError::TlsHandshake(e.to_string()));
             }
         }
     }
@@ -415,12 +415,12 @@ where
 fn map_rustls_error(err: &rustls::Error) -> PostieError {
     match err {
         rustls::Error::InvalidCertificate(cert_err) => {
-            PostieError::PeerFailedVerification(format!("{cert_err:?}"))
+            PostieError::TlsVerify(format!("{cert_err:?}"))
         }
         rustls::Error::InvalidCertRevocationList(crl_err) => {
-            PostieError::PeerFailedVerification(format!("{crl_err:?}"))
+            PostieError::TlsVerify(format!("{crl_err:?}"))
         }
-        other => PostieError::SslConnectError(other.to_string()),
+        other => PostieError::TlsHandshake(other.to_string()),
     }
 }
 
@@ -429,7 +429,7 @@ fn remaining_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, Post
         Some(dl) => {
             let now = Instant::now();
             if now >= dl {
-                Err(PostieError::OperationTimedOut("deadline reached".into()))
+                Err(PostieError::Timeout("deadline reached".into()))
             } else {
                 Ok(Some(dl - now))
             }

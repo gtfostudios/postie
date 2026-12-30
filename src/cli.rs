@@ -1,4 +1,4 @@
-//! Curl-compatible CLI argument parser plus built-in `--stat` waterfall mode.
+//! CLI argument parser plus built-in `--stat` timing waterfall options for `postie`.
 
 use std::fs;
 use std::io::{self, Read};
@@ -99,6 +99,7 @@ pub struct Config {
     pub dictionary: Option<String>,
     pub proxy: Option<String>,
     pub proxy_user: Option<String>,
+    pub proxy_digest: bool,
     pub noproxy: Option<String>,
     pub insecure: bool,
     pub cacert: Option<String>,
@@ -111,6 +112,8 @@ pub struct Config {
     pub max_time: Option<Duration>,
     pub retry: u32,
     pub retry_delay: Option<Duration>,
+    pub retry_connrefused: bool,
+    pub retry_all_errors: bool,
     pub stat_mode: bool,
     pub show_version: bool,
     pub show_help: bool,
@@ -154,6 +157,7 @@ impl Default for Config {
             dictionary: None,
             proxy: None,
             proxy_user: None,
+            proxy_digest: false,
             noproxy: None,
             insecure: false,
             cacert: None,
@@ -166,6 +170,8 @@ impl Default for Config {
             max_time: None,
             retry: 0,
             retry_delay: None,
+            retry_connrefused: false,
+            retry_all_errors: false,
             stat_mode: false,
             show_version: false,
             show_help: false,
@@ -215,7 +221,8 @@ pub fn help_text() -> String {
                --compressed              Request/decode gzip, deflate, br, zstd\n\
                --dictionary <file>       RFC 9842 shared dictionary for dcb/dcz\n\
            -x, --proxy <url>             Use HTTP/HTTPS/SOCKS5/SOCKS5H proxy\n\
-               --proxy-user <user:pass>  Proxy Basic/SOCKS5 credentials\n\
+               --proxy-user <user:pass>  Proxy Basic/Digest/SOCKS5 credentials\n\
+               --proxy-digest            Use RFC 7616 Digest auth for proxy (no Basic probe)\n\
                --noproxy <list>          Comma-separated hosts/CIDRs bypassing proxy\n\
                --resolve <h:p:addr,...>  Pin DNS resolution (supports * and [::1])\n\
                --http1.0 / --http1.1     Force HTTP/1.0 or HTTP/1.1\n\
@@ -228,9 +235,11 @@ pub fn help_text() -> String {
            -4, --ipv4 / -6, --ipv6       Force IPv4 or IPv6\n\
                --connect-timeout <sec>   Connect timeout\n\
            -m, --max-time <sec>          Maximum total transfer time\n\
-               --retry <n>               Retry on transient errors (5xx/timeout/conn)\n\
+               --retry <n>               Retry on transient errors (5xx/429/408/timeout)\n\
                --retry-delay <sec>       Fixed delay between retries\n\
-               --stat                    Print HTTP timing waterfall on stderr\n\
+               --retry-connrefused       Also retry on connection refused errors\n\
+               --retry-all-errors        Retry on any transfer or HTTP >= 400 error\n\
+               --stat                    Print transfer timing timeline on stderr\n\
            -V, --version                 Print version and exit\n\
            -h, --help                    Print this help and exit\n"
     )
@@ -345,6 +354,7 @@ where
         }
         "proxy" => cfg.proxy = Some(take_val(name, iter)?),
         "proxy-user" => cfg.proxy_user = Some(take_val(name, iter)?),
+        "proxy-digest" => cfg.proxy_digest = true,
         "noproxy" => cfg.noproxy = Some(take_val(name, iter)?),
         "continue-at" => {
             cfg.continue_at = Some(parse_continue_at(&take_val(name, iter)?)?);
@@ -406,6 +416,8 @@ where
             let v = take_val(name, iter)?;
             cfg.retry_delay = Some(parse_timeout(name, &v)?);
         }
+        "retry-connrefused" => cfg.retry_connrefused = true,
+        "retry-all-errors" => cfg.retry_all_errors = true,
         _ => return Err(PostieError::Cli(format!("option --{name}: is unknown"))),
     }
 
@@ -597,29 +609,29 @@ fn load_write_out(raw: &str) -> Result<String, PostieError> {
             let mut s = String::new();
             io::stdin()
                 .read_to_string(&mut s)
-                .map_err(|e| PostieError::ReadFileError(format!("failed reading -w stdin: {e}")))?;
+                .map_err(|e| PostieError::InputRead(format!("failed reading -w stdin: {e}")))?;
             Ok(s)
         } else {
             fs::read_to_string(path)
-                .map_err(|e| PostieError::ReadFileError(format!("failed reading {path}: {e}")))
+                .map_err(|e| PostieError::InputRead(format!("failed reading {path}: {e}")))
         }
     } else {
         Ok(raw.to_string())
     }
 }
 
-/// Appends `-d` / `--data-binary` payload, stripping `\r`/`\n` on ASCII `@file` reads like curl.
+/// Appends `-d` / `--data-binary` payload, stripping `\r`/`\n` on ASCII `@file` reads.
 fn append_data(cfg: &mut Config, raw: &str, strip_newlines: bool) -> Result<(), PostieError> {
     let mut payload = if let Some(path) = raw.strip_prefix('@') {
         let mut buf = if path == "-" {
             let mut b = Vec::new();
             io::stdin()
                 .read_to_end(&mut b)
-                .map_err(|e| PostieError::ReadFileError(format!("failed reading stdin: {e}")))?;
+                .map_err(|e| PostieError::InputRead(format!("failed reading stdin: {e}")))?;
             b
         } else {
             fs::read(path)
-                .map_err(|e| PostieError::ReadFileError(format!("failed to open {path}: {e}")))?
+                .map_err(|e| PostieError::InputRead(format!("failed to open {path}: {e}")))?
         };
         if strip_newlines {
             buf.retain(|&b| b != b'\r' && b != b'\n');
@@ -653,7 +665,7 @@ fn encode_data_urlencode(raw: &str) -> Result<String, PostieError> {
         }
     } else if let Some((name, path)) = raw.split_once('@') {
         let bytes = fs::read(path)
-            .map_err(|e| PostieError::ReadFileError(format!("failed to open {path}: {e}")))?;
+            .map_err(|e| PostieError::InputRead(format!("failed to open {path}: {e}")))?;
         if name.is_empty() {
             Ok(pct_encode(&bytes))
         } else {
@@ -668,7 +680,7 @@ fn pct_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if b == b' ' {
-            // Match curl's --data-urlencode form encoding (space -> '+').
+            // application/x-www-form-urlencoded encodes space as '+'.
             out.push('+');
         } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);

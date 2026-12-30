@@ -1,4 +1,4 @@
-//! Clean-room, zero-copy Rust HTTP/1.1, HTTP/2, and TLS CLI modeled on curl.
+//! Clean-room, zero-copy Rust HTTP/1.1, HTTP/2, and TLS CLI with built-in transfer timing.
 #![forbid(unsafe_code)]
 
 pub mod base64;
@@ -281,10 +281,10 @@ where
             let res = client::execute_with_sink(&config, &mut sink, &mut stderr, resume_offset);
             if res.0.is_ok() {
                 // Only create an empty file when we weren't already complete via 416 resume.
-                let already_done = res.1.http_code == 416;
+                let already_done = res.1.status_code == 416;
                 if !already_done {
                     if let Err(e) = sink.ensure_file().and_then(|()| sink.flush()) {
-                        let err = PostieError::WriteError(e.to_string());
+                        let err = PostieError::OutputWrite(e.to_string());
                         emit_error(&config, &err, &mut stderr);
                         emit_write_out(&config, &res.1, &mut stdout, &mut stderr);
                         return err.exit_code();

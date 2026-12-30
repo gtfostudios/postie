@@ -83,8 +83,8 @@ impl ChunkDecoder {
     /// Returns the number of input bytes consumed.
     ///
     /// # Errors
-    /// Returns [`PostieError::RecvError`] on invalid chunk framing or overflow, and
-    /// [`PostieError::WriteError`] if `out` fails to write.
+    /// Returns [`PostieError::TransportIo`] on invalid chunk framing or overflow, and
+    /// [`PostieError::OutputWrite`] if `out` fails to write.
     pub fn decode<W: Write>(&mut self, input: &[u8], out: &mut W) -> Result<usize, PostieError> {
         let mut idx = 0;
 
@@ -114,12 +114,12 @@ impl ChunkDecoder {
 
                         if saw_cr {
                             if b != b'\n' {
-                                return Err(PostieError::RecvError(
+                                return Err(PostieError::TransportIo(
                                     "malformed chunk size CRLF".into(),
                                 ));
                             }
                             if digits == 0 {
-                                return Err(PostieError::RecvError(
+                                return Err(PostieError::TransportIo(
                                     "missing chunk size digits".into(),
                                 ));
                             }
@@ -136,7 +136,7 @@ impl ChunkDecoder {
                             saw_cr = true;
                         } else if b == b';' {
                             if digits == 0 {
-                                return Err(PostieError::RecvError(
+                                return Err(PostieError::TransportIo(
                                     "missing chunk size before extension".into(),
                                 ));
                             }
@@ -146,11 +146,11 @@ impl ChunkDecoder {
                                 .checked_mul(16)
                                 .and_then(|s| s.checked_add(u64::from(val)))
                                 .ok_or_else(|| {
-                                    PostieError::RecvError("chunk size overflow".into())
+                                    PostieError::TransportIo("chunk size overflow".into())
                                 })?;
                             digits += 1;
                         } else {
-                            return Err(PostieError::RecvError(
+                            return Err(PostieError::TransportIo(
                                 "invalid hex digit in chunk size".into(),
                             ));
                         }
@@ -169,7 +169,7 @@ impl ChunkDecoder {
                     let avail = (input.len() - idx) as u64;
                     let take = remaining.min(avail) as usize;
                     out.write_all(&input[idx..idx + take])
-                        .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                        .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
                     idx += take;
                     self.decoded_bytes += take as u64;
                     let left = remaining - take as u64;
@@ -195,7 +195,7 @@ impl ChunkDecoder {
                     let b = input[idx];
                     idx += 1;
                     if b != b'\r' {
-                        return Err(PostieError::RecvError(
+                        return Err(PostieError::TransportIo(
                             "expected CR after chunk data".into(),
                         ));
                     }
@@ -205,7 +205,7 @@ impl ChunkDecoder {
                     let b = input[idx];
                     idx += 1;
                     if b != b'\n' {
-                        return Err(PostieError::RecvError(
+                        return Err(PostieError::TransportIo(
                             "expected LF after chunk data".into(),
                         ));
                     }
@@ -227,7 +227,7 @@ impl ChunkDecoder {
                         if span_len > 0 {
                             self.trailer_bytes = self.trailer_bytes.saturating_add(span_len);
                             if self.trailer_bytes > MAX_TRAILER_BYTES {
-                                return Err(PostieError::RecvError(
+                                return Err(PostieError::TransportIo(
                                     "chunked trailers exceed 64 KiB cap".into(),
                                 ));
                             }
@@ -258,7 +258,7 @@ impl ChunkDecoder {
                     let b = input[idx];
                     idx += 1;
                     if b != b'\n' {
-                        return Err(PostieError::RecvError("malformed chunk trailer".into()));
+                        return Err(PostieError::TransportIo("malformed chunk trailer".into()));
                     }
                     if at_line_start {
                         self.state = State::Done;
@@ -339,7 +339,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             dec.decode(b"zz\r\n", &mut out),
-            Err(PostieError::RecvError(_))
+            Err(PostieError::TransportIo(_))
         ));
     }
 }

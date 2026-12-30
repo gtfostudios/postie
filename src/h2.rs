@@ -214,7 +214,7 @@ impl<'a> BodyPump<'a> {
                         self.buf_pos = 0;
                         self.buf_end = 0;
                         let n = reader.read(&mut self.buf).map_err(|e| {
-                            PostieError::ReadFileError(format!("failed reading upload stream: {e}"))
+                            PostieError::InputRead(format!("failed reading upload stream: {e}"))
                         })?;
                         if n == 0 {
                             self.reader_eof = true;
@@ -323,7 +323,7 @@ impl DeadlineThrottle {
         let rem = dl
             .checked_duration_since(now)
             .filter(|d| !d.is_zero())
-            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
+            .ok_or_else(|| PostieError::Timeout("deadline exceeded".into()))?;
         let should_update = match self.last_applied {
             None => true,
             Some(prev) => {
@@ -358,7 +358,7 @@ fn ensure_buffered<S: Read, T: FnMut(Option<Duration>)>(
     while read_buf.filled().len() < needed {
         throttle.refresh(set_timeout)?;
         match read_buf.read_more(stream, false) {
-            Ok(0) => return Err(PostieError::GotNothing),
+            Ok(0) => return Err(PostieError::EmptyResponse),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -367,11 +367,11 @@ fn ensure_buffered<S: Read, T: FnMut(Option<Duration>)>(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut(
+                return Err(PostieError::Timeout(
                     "HTTP/2 read timed out".into(),
                 ));
             }
-            Err(e) => return Err(PostieError::Http2Error(e.to_string())),
+            Err(e) => return Err(PostieError::Http2Protocol(e.to_string())),
         }
     }
     Ok(())
@@ -405,7 +405,7 @@ fn write_all_mapped<S: Write>(stream: &mut S, mut data: &[u8]) -> Result<(), Pos
     while !data.is_empty() {
         match stream.write(data) {
             Ok(0) => {
-                return Err(PostieError::Http2Error(
+                return Err(PostieError::Http2Protocol(
                     "connection closed during write".into(),
                 ))
             }
@@ -417,11 +417,11 @@ fn write_all_mapped<S: Write>(stream: &mut S, mut data: &[u8]) -> Result<(), Pos
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::OperationTimedOut(
+                return Err(PostieError::Timeout(
                     "HTTP/2 write timed out".into(),
                 ));
             }
-            Err(e) => return Err(PostieError::Http2Error(e.to_string())),
+            Err(e) => return Err(PostieError::Http2Protocol(e.to_string())),
         }
     }
     Ok(())
@@ -436,8 +436,8 @@ pub enum H2Event<'a> {
 /// Executes a single HTTP/2 request on a fresh connection (stream 1).
 ///
 /// # Errors
-/// Returns [`PostieError::Http2Error`] (exit 16) on framing/GOAWAY errors and
-/// [`PostieError::Http2StreamError`] (exit 92) on `RST_STREAM`.
+/// Returns [`PostieError::Http2Protocol`] (exit 16) on framing/GOAWAY errors and
+/// [`PostieError::Http2Stream`] (exit 92) on `RST_STREAM`.
 pub fn exchange<S, F>(
     stream: &mut S,
     headers: &[(&str, &str)],
@@ -455,8 +455,8 @@ where
 /// Executes an HTTP/2 request on a fresh connection while enforcing an optional `deadline`.
 ///
 /// # Errors
-/// Returns [`PostieError::Http2Error`] (exit 16), [`PostieError::Http2StreamError`] (exit 92),
-/// or [`PostieError::OperationTimedOut`] (exit 28).
+/// Returns [`PostieError::Http2Protocol`] (exit 16), [`PostieError::Http2Stream`] (exit 92),
+/// or [`PostieError::Timeout`] (exit 28).
 pub fn exchange_with_deadline<S, T, F>(
     stream: &mut S,
     headers: &[(&str, &str)],
@@ -491,8 +491,8 @@ where
 /// Executes an HTTP/2 request on a potentially reused [`H2ConnState`] with streaming body upload.
 ///
 /// # Errors
-/// Returns [`PostieError::Http2Error`] (exit 16), [`PostieError::Http2StreamError`] (exit 92),
-/// [`PostieError::ReadFileError`] (exit 26), or [`PostieError::OperationTimedOut`] (exit 28).
+/// Returns [`PostieError::Http2Protocol`] (exit 16), [`PostieError::Http2Stream`] (exit 92),
+/// [`PostieError::InputRead`] (exit 26), or [`PostieError::Timeout`] (exit 28).
 #[allow(clippy::too_many_arguments)]
 pub fn exchange_on_conn<S, T, F>(
     stream: &mut S,
@@ -605,7 +605,7 @@ where
         let fh = parse_frame_header(&conn.read_buf.filled()[..9]);
         // Enforce advertised SETTINGS_MAX_FRAME_SIZE per RFC 9113 §4.2.
         if fh.length > LOCAL_MAX_FRAME_SIZE {
-            return Err(PostieError::Http2Error(
+            return Err(PostieError::Http2Protocol(
                 "frame payload exceeds advertised SETTINGS_MAX_FRAME_SIZE".into(),
             ));
         }
@@ -623,7 +623,7 @@ where
             && !(fh.frame_type == FRAME_CONTINUATION && fh.stream_id == stream_id)
         {
             conn.read_buf.consume(frame_total);
-            return Err(PostieError::Http2Error(
+            return Err(PostieError::Http2Protocol(
                 "expected CONTINUATION frame on active stream".into(),
             ));
         }
@@ -632,21 +632,21 @@ where
             FRAME_SETTINGS => {
                 if fh.stream_id != 0 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "SETTINGS on non-zero stream".into(),
                     ));
                 }
                 if fh.flags & FLAG_ACK != 0 {
                     if fh.length != 0 {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "SETTINGS ACK with non-zero length".into(),
                         ));
                     }
                 } else {
                     if fh.length % 6 != 0 {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error("invalid SETTINGS length".into()));
+                        return Err(PostieError::Http2Protocol("invalid SETTINGS length".into()));
                     }
                     let mut window_grew = false;
                     for entry in payload_buf.as_chunks::<6>().0 {
@@ -656,7 +656,7 @@ where
                             SETTINGS_MAX_FRAME_SIZE => {
                                 if !(16_384..=16_777_215).contains(&val) {
                                     conn.read_buf.consume(frame_total);
-                                    return Err(PostieError::Http2Error(
+                                    return Err(PostieError::Http2Protocol(
                                         "invalid SETTINGS_MAX_FRAME_SIZE".into(),
                                     ));
                                 }
@@ -665,7 +665,7 @@ where
                             SETTINGS_INITIAL_WINDOW_SIZE => {
                                 if val > 0x7fff_ffff {
                                     conn.read_buf.consume(frame_total);
-                                    return Err(PostieError::Http2Error(
+                                    return Err(PostieError::Http2Protocol(
                                         "invalid SETTINGS_INITIAL_WINDOW_SIZE".into(),
                                     ));
                                 }
@@ -675,7 +675,7 @@ where
                                 let next_win = stream_send_window + delta;
                                 if next_win > MAX_FLOW_WINDOW {
                                     conn.read_buf.consume(frame_total);
-                                    return Err(PostieError::Http2Error(
+                                    return Err(PostieError::Http2Protocol(
                                         "stream flow-control window overflow".into(),
                                     ));
                                 }
@@ -707,7 +707,7 @@ where
             FRAME_PING => {
                 if fh.stream_id != 0 || fh.length != 8 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error("invalid PING frame".into()));
+                    return Err(PostieError::Http2Protocol("invalid PING frame".into()));
                 }
                 if fh.flags & FLAG_ACK == 0 {
                     let mut ping_data = [0u8; 8];
@@ -721,7 +721,7 @@ where
             FRAME_WINDOW_UPDATE => {
                 if fh.length != 4 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "invalid WINDOW_UPDATE length".into(),
                     ));
                 }
@@ -733,14 +733,14 @@ where
                 ]);
                 conn.read_buf.consume(frame_total);
                 if inc == 0 {
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "zero WINDOW_UPDATE increment".into(),
                     ));
                 }
                 if fh.stream_id == 0 {
                     let next = conn.conn_send_window + i64::from(inc);
                     if next > MAX_FLOW_WINDOW {
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "connection flow-control window overflow".into(),
                         ));
                     }
@@ -748,7 +748,7 @@ where
                 } else if fh.stream_id == stream_id {
                     let next = stream_send_window + i64::from(inc);
                     if next > MAX_FLOW_WINDOW {
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "stream flow-control window overflow".into(),
                         ));
                     }
@@ -771,7 +771,7 @@ where
             FRAME_GOAWAY => {
                 if fh.stream_id != 0 || fh.length < 8 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error("invalid GOAWAY frame".into()));
+                    return Err(PostieError::Http2Protocol("invalid GOAWAY frame".into()));
                 }
                 let last_stream = u32::from_be_bytes([
                     payload_buf[0] & 0x7f,
@@ -788,7 +788,7 @@ where
                 conn.read_buf.consume(frame_total);
                 conn.goaway_received = true;
                 if last_stream < stream_id || err_code != 0 {
-                    return Err(PostieError::Http2Error(format!(
+                    return Err(PostieError::Http2Protocol(format!(
                         "received GOAWAY last_stream={last_stream} error={err_code}"
                     )));
                 }
@@ -798,13 +798,13 @@ where
                 // RFC 9113 §6.4: RST_STREAM on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "RST_STREAM on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.length != 4 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error("invalid RST_STREAM length".into()));
+                    return Err(PostieError::Http2Protocol("invalid RST_STREAM length".into()));
                 }
                 if fh.stream_id == stream_id {
                     let err_code = u32::from_be_bytes([
@@ -814,7 +814,7 @@ where
                         payload_buf[3],
                     ]);
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2StreamError(format!(
+                    return Err(PostieError::Http2Stream(format!(
                         "stream {stream_id} reset (error code {err_code})"
                     )));
                 }
@@ -823,7 +823,7 @@ where
                 // RFC 9113 §6.2: HEADERS on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "HEADERS on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
@@ -831,7 +831,7 @@ where
                     let slice = strip_padding_and_priority(payload_buf, fh.flags)?;
                     if slice.len() > MAX_HEADER_BLOCK_BYTES {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "HEADERS block exceeds 64 KiB cap".into(),
                         ));
                     }
@@ -844,7 +844,7 @@ where
                             let trailers =
                                 decode_trailer_block(&mut conn.hpack_dec, &header_block)?;
                             if !header_end_stream {
-                                return Err(PostieError::Http2Error(
+                                return Err(PostieError::Http2Protocol(
                                     "trailing HEADERS missing END_STREAM".into(),
                                 ));
                             }
@@ -888,21 +888,21 @@ where
                 // RFC 9113 §6.10: CONTINUATION on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "CONTINUATION on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.stream_id == stream_id {
                     if !awaiting_continuation {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "unsolicited CONTINUATION frame".into(),
                         ));
                     }
                     if header_block.len().saturating_add(payload_buf.len()) > MAX_HEADER_BLOCK_BYTES
                     {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "CONTINUATION header block exceeds 64 KiB cap".into(),
                         ));
                     }
@@ -914,7 +914,7 @@ where
                             let trailers =
                                 decode_trailer_block(&mut conn.hpack_dec, &header_block)?;
                             if !header_end_stream {
-                                return Err(PostieError::Http2Error(
+                                return Err(PostieError::Http2Protocol(
                                     "trailing HEADERS missing END_STREAM".into(),
                                 ));
                             }
@@ -954,14 +954,14 @@ where
                 // RFC 9113 §6.1: DATA on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "DATA on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.stream_id == stream_id {
                     if final_head.is_none() {
                         conn.read_buf.consume(frame_total);
-                        return Err(PostieError::Http2Error(
+                        return Err(PostieError::Http2Protocol(
                             "DATA received before HEADERS".into(),
                         ));
                     }
@@ -1025,7 +1025,7 @@ where
         conn.read_buf.consume(frame_total);
     }
 
-    let head = final_head.ok_or(PostieError::GotNothing)?;
+    let head = final_head.ok_or(PostieError::EmptyResponse)?;
     conn.last_stream_clean = stream_ended && pump.done && !conn.goaway_received;
     Ok((head, body_bytes))
 }
@@ -1058,13 +1058,13 @@ fn strip_padding(payload: &[u8], flags: u8) -> Result<&[u8], PostieError> {
         return Ok(payload);
     }
     if payload.is_empty() {
-        return Err(PostieError::Http2Error(
+        return Err(PostieError::Http2Protocol(
             "padded frame missing pad length".into(),
         ));
     }
     let pad_len = usize::from(payload[0]);
     if pad_len >= payload.len() {
-        return Err(PostieError::Http2Error(
+        return Err(PostieError::Http2Protocol(
             "padding exceeds frame payload".into(),
         ));
     }
@@ -1075,7 +1075,7 @@ fn strip_padding_and_priority(payload: &[u8], flags: u8) -> Result<&[u8], Postie
     let mut slice = strip_padding(payload, flags)?;
     if flags & FLAG_PRIORITY != 0 {
         if slice.len() < 5 {
-            return Err(PostieError::Http2Error(
+            return Err(PostieError::Http2Protocol(
                 "truncated priority fields in HEADERS".into(),
             ));
         }
@@ -1092,19 +1092,19 @@ fn decode_trailer_block(
     let mut trailers = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
         let name = String::from_utf8(k)
-            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK trailer name".into()))?;
+            .map_err(|_| PostieError::Http2Protocol("non-UTF-8 HPACK trailer name".into()))?;
         let val = String::from_utf8(v)
-            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK trailer value".into()))?;
+            .map_err(|_| PostieError::Http2Protocol("non-UTF-8 HPACK trailer value".into()))?;
         // RFC 9113 §8.1: trailing HEADERS MUST NOT include pseudo-headers.
         if name.starts_with(':') {
-            return Err(PostieError::Http2Error(format!(
+            return Err(PostieError::Http2Protocol(format!(
                 "pseudo-header {name} forbidden in trailing HEADERS (PROTOCOL_ERROR)"
             )));
         }
         if postie_hw::has_http_invalid_bytes(name.as_bytes(), true)
             || postie_hw::has_http_invalid_bytes(val.as_bytes(), false)
         {
-            return Err(PostieError::Http2Error(
+            return Err(PostieError::Http2Protocol(
                 "invalid control char or uppercase byte in HTTP/2 trailer".into(),
             ));
         }
@@ -1131,25 +1131,25 @@ where
 
     for (k, v) in pairs {
         let name = String::from_utf8(k)
-            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header name".into()))?;
+            .map_err(|_| PostieError::Http2Protocol("non-UTF-8 HPACK header name".into()))?;
         let val = String::from_utf8(v)
-            .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header value".into()))?;
+            .map_err(|_| PostieError::Http2Protocol("non-UTF-8 HPACK header value".into()))?;
         if postie_hw::has_http_invalid_bytes(name.as_bytes(), true)
             || postie_hw::has_http_invalid_bytes(val.as_bytes(), false)
         {
-            return Err(PostieError::Http2Error(
+            return Err(PostieError::Http2Protocol(
                 "invalid control char or uppercase byte in HTTP/2 header".into(),
             ));
         }
         if name == ":status" {
             if val.len() != 3 || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(PostieError::Http2Error(format!("invalid :status {val}")));
+                return Err(PostieError::Http2Protocol(format!("invalid :status {val}")));
             }
             status_code = val
                 .parse::<u16>()
-                .map_err(|_| PostieError::Http2Error(format!("invalid :status {val}")))?;
+                .map_err(|_| PostieError::Http2Protocol(format!("invalid :status {val}")))?;
             if !(100..=599).contains(&status_code) {
-                return Err(PostieError::Http2Error(format!(
+                return Err(PostieError::Http2Protocol(format!(
                     "out-of-range :status {status_code}"
                 )));
             }
@@ -1160,7 +1160,7 @@ where
     }
 
     if status_code == 0 {
-        return Err(PostieError::Http2Error(
+        return Err(PostieError::Http2Protocol(
             "missing :status pseudo-header".into(),
         ));
     }

@@ -218,10 +218,10 @@ pub fn encode_int(out: &mut Vec<u8>, mut value: u64, prefix_bits: u8, prefix_mas
 /// Returns `(value, bytes_consumed)`.
 ///
 /// # Errors
-/// Returns [`PostieError::Http2Error`] on truncated input or integer overflow.
+/// Returns [`PostieError::Http2Protocol`] on truncated input or integer overflow.
 pub fn decode_int(data: &[u8], prefix_bits: u8) -> Result<(u64, usize), PostieError> {
     if data.is_empty() {
-        return Err(PostieError::Http2Error("HPACK truncated integer".into()));
+        return Err(PostieError::Http2Protocol("HPACK truncated integer".into()));
     }
     let max_prefix = (1u64 << prefix_bits) - 1;
     let mut val = u64::from(data[0]) & max_prefix;
@@ -232,19 +232,19 @@ pub fn decode_int(data: &[u8], prefix_bits: u8) -> Result<(u64, usize), PostieEr
     let mut pos = 1usize;
     loop {
         if pos >= data.len() {
-            return Err(PostieError::Http2Error("HPACK truncated varint".into()));
+            return Err(PostieError::Http2Protocol("HPACK truncated varint".into()));
         }
         let b = data[pos];
         pos += 1;
         if m >= 63 {
-            return Err(PostieError::Http2Error("HPACK integer overflow".into()));
+            return Err(PostieError::Http2Protocol("HPACK integer overflow".into()));
         }
         let shifted = u64::from(b & 0x7f)
             .checked_shl(m)
-            .ok_or_else(|| PostieError::Http2Error("HPACK integer shift overflow".into()))?;
+            .ok_or_else(|| PostieError::Http2Protocol("HPACK integer shift overflow".into()))?;
         val = val
             .checked_add(shifted)
-            .ok_or_else(|| PostieError::Http2Error("HPACK integer add overflow".into()))?;
+            .ok_or_else(|| PostieError::Http2Protocol("HPACK integer add overflow".into()))?;
         m += 7;
         if b & 0x80 == 0 {
             return Ok((val, pos));
@@ -255,7 +255,7 @@ pub fn decode_int(data: &[u8], prefix_bits: u8) -> Result<(u64, usize), PostieEr
 /// Decodes an RFC 7541 Appendix B Huffman-encoded byte slice via a 4-bit nibble DFA.
 ///
 /// # Errors
-/// Returns [`PostieError::Http2Error`] on EOS symbol inside data or invalid padding (>7 bits or non-1s).
+/// Returns [`PostieError::Http2Protocol`] on EOS symbol inside data or invalid padding (>7 bits or non-1s).
 pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
     let dfa = HUFF_DFA.get_or_init(build_huffman_dfa);
     let mut out = Vec::with_capacity(data.len().saturating_mul(2));
@@ -264,7 +264,7 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
     for &byte in data {
         let hi = dfa.trans[state][(byte >> 4) as usize];
         if hi.flags & FLAG_FAIL != 0 {
-            return Err(PostieError::Http2Error("HPACK EOS symbol in string".into()));
+            return Err(PostieError::Http2Protocol("HPACK EOS symbol in string".into()));
         }
         if hi.flags & FLAG_SYM != 0 {
             out.push(hi.sym);
@@ -273,7 +273,7 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
 
         let lo = dfa.trans[state][(byte & 0x0f) as usize];
         if lo.flags & FLAG_FAIL != 0 {
-            return Err(PostieError::Http2Error("HPACK EOS symbol in string".into()));
+            return Err(PostieError::Http2Protocol("HPACK EOS symbol in string".into()));
         }
         if lo.flags & FLAG_SYM != 0 {
             out.push(lo.sym);
@@ -282,7 +282,7 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
     }
 
     if !dfa.accept[state] {
-        return Err(PostieError::Http2Error(
+        return Err(PostieError::Http2Protocol(
             "HPACK invalid Huffman padding".into(),
         ));
     }
@@ -297,17 +297,17 @@ pub fn encode_string_raw(out: &mut Vec<u8>, s: &[u8]) {
 
 fn decode_string(data: &[u8]) -> Result<(Vec<u8>, usize), PostieError> {
     if data.is_empty() {
-        return Err(PostieError::Http2Error("HPACK truncated string".into()));
+        return Err(PostieError::Http2Protocol("HPACK truncated string".into()));
     }
     let huffman = (data[0] & 0x80) != 0;
     let (len, hdr_len) = decode_int(data, 7)?;
     let len_usize = usize::try_from(len)
-        .map_err(|_| PostieError::Http2Error("HPACK string too large".into()))?;
+        .map_err(|_| PostieError::Http2Protocol("HPACK string too large".into()))?;
     let end = hdr_len
         .checked_add(len_usize)
-        .ok_or_else(|| PostieError::Http2Error("HPACK string length overflow".into()))?;
+        .ok_or_else(|| PostieError::Http2Protocol("HPACK string length overflow".into()))?;
     if end > data.len() {
-        return Err(PostieError::Http2Error(
+        return Err(PostieError::Http2Protocol(
             "HPACK string past buffer end".into(),
         ));
     }
@@ -357,7 +357,7 @@ impl Decoder {
 
     fn lookup(&self, index: usize) -> Result<(Vec<u8>, Vec<u8>), PostieError> {
         if index == 0 {
-            return Err(PostieError::Http2Error("HPACK index 0 is invalid".into()));
+            return Err(PostieError::Http2Protocol("HPACK index 0 is invalid".into()));
         }
         if index <= STATIC_TABLE.len() {
             let (k, v) = STATIC_TABLE[index - 1];
@@ -365,14 +365,14 @@ impl Decoder {
         }
         let dyn_idx = index - STATIC_TABLE.len() - 1;
         self.dynamic.get(dyn_idx).cloned().ok_or_else(|| {
-            PostieError::Http2Error(format!("HPACK dynamic index {index} out of range"))
+            PostieError::Http2Protocol(format!("HPACK dynamic index {index} out of range"))
         })
     }
 
     /// Looks up strictly the header name without cloning the value (avoids wasted alloc on literals).
     fn lookup_name(&self, index: usize) -> Result<Vec<u8>, PostieError> {
         if index == 0 {
-            return Err(PostieError::Http2Error("HPACK index 0 is invalid".into()));
+            return Err(PostieError::Http2Protocol("HPACK index 0 is invalid".into()));
         }
         if index <= STATIC_TABLE.len() {
             return Ok(STATIC_TABLE[index - 1].0.to_vec());
@@ -382,7 +382,7 @@ impl Decoder {
             .get(dyn_idx)
             .map(|(k, _)| k.clone())
             .ok_or_else(|| {
-                PostieError::Http2Error(format!("HPACK dynamic index {index} out of range"))
+                PostieError::Http2Protocol(format!("HPACK dynamic index {index} out of range"))
             })
     }
 
@@ -412,7 +412,7 @@ impl Decoder {
     /// Decodes a complete HPACK header block into `(name, value)` byte pairs.
     ///
     /// # Errors
-    /// Returns [`PostieError::Http2Error`] on malformed representations or invalid table updates.
+    /// Returns [`PostieError::Http2Protocol`] on malformed representations or invalid table updates.
     pub fn decode_block(&mut self, block: &[u8]) -> Result<HeaderList, PostieError> {
         const MAX_DECODED_HEADER_BYTES: usize = 64 * 1024;
         let mut pos = 0usize;
@@ -428,7 +428,7 @@ impl Decoder {
                 let (idx, n) = decode_int(&block[pos..], 7)?;
                 pos += n;
                 let idx = usize::try_from(idx)
-                    .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                    .map_err(|_| PostieError::Http2Protocol("HPACK index overflow".into()))?;
                 Some(self.lookup(idx)?)
             } else if b & 0x40 != 0 {
                 // Literal Header Field with Incremental Indexing (§6.2.1)
@@ -441,7 +441,7 @@ impl Decoder {
                     s
                 } else {
                     let idx = usize::try_from(idx)
-                        .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                        .map_err(|_| PostieError::Http2Protocol("HPACK index overflow".into()))?;
                     self.lookup_name(idx)?
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
@@ -451,16 +451,16 @@ impl Decoder {
             } else if b & 0x20 != 0 {
                 // Dynamic Table Size Update (§6.3)
                 if saw_non_size_update {
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "HPACK dynamic table size update after header".into(),
                     ));
                 }
                 let (new_size, n) = decode_int(&block[pos..], 5)?;
                 pos += n;
                 let sz = usize::try_from(new_size)
-                    .map_err(|_| PostieError::Http2Error("HPACK table size overflow".into()))?;
+                    .map_err(|_| PostieError::Http2Protocol("HPACK table size overflow".into()))?;
                 if sz > self.protocol_max_size {
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "HPACK table size exceeds SETTINGS limit".into(),
                     ));
                 }
@@ -478,7 +478,7 @@ impl Decoder {
                     s
                 } else {
                     let idx = usize::try_from(idx)
-                        .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
+                        .map_err(|_| PostieError::Http2Protocol("HPACK index overflow".into()))?;
                     self.lookup_name(idx)?
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
@@ -491,7 +491,7 @@ impl Decoder {
                     .saturating_add(v.len())
                     .saturating_add(32);
                 if decoded_bytes > MAX_DECODED_HEADER_BYTES {
-                    return Err(PostieError::Http2Error(
+                    return Err(PostieError::Http2Protocol(
                         "decoded HPACK header list exceeds 64 KiB cap".into(),
                     ));
                 }

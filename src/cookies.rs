@@ -67,7 +67,7 @@ impl CookieJar {
         }
 
         let content = fs::read_to_string(arg).map_err(|e| {
-            PostieError::ReadFileError(format!("cannot read cookie file {arg}: {e}"))
+            PostieError::InputRead(format!("cannot read cookie file {arg}: {e}"))
         })?;
         self.load_netscape(&content);
         Ok(())
@@ -278,7 +278,7 @@ impl CookieJar {
     /// Writes stored cookies in Netscape HTTP Cookie File format.
     ///
     /// # Errors
-    /// Returns [`PostieError::WriteError`] if the file cannot be created or written.
+    /// Returns [`PostieError::OutputWrite`] if the file cannot be created or written.
     pub fn save_netscape(&self, path: &str) -> Result<(), PostieError> {
         let mut out = String::from("# Netscape HTTP Cookie File\n# Written by postie\n\n");
         let now = now_unix();
@@ -319,15 +319,15 @@ impl CookieJar {
                 .mode(0o600)
                 .open(path)
                 .map_err(|e| {
-                    PostieError::WriteError(format!("cannot create cookie jar {path}: {e}"))
+                    PostieError::OutputWrite(format!("cannot create cookie jar {path}: {e}"))
                 })?
         };
         #[cfg(not(unix))]
         let mut file = fs::File::create(path).map_err(|e| {
-            PostieError::WriteError(format!("cannot create cookie jar {path}: {e}"))
+            PostieError::OutputWrite(format!("cannot create cookie jar {path}: {e}"))
         })?;
         file.write_all(out.as_bytes())
-            .map_err(|e| PostieError::WriteError(format!("cannot write cookie jar {path}: {e}")))?;
+            .map_err(|e| PostieError::OutputWrite(format!("cannot write cookie jar {path}: {e}")))?;
         Ok(())
     }
 

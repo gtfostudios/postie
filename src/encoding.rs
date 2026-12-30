@@ -47,17 +47,17 @@ pub fn format_available_dictionary(dict_bytes: &[u8]) -> String {
 /// Validates and loads an RFC 9842 dictionary file within `MAX_OFFLINE_SHARED_DICT_BYTES`.
 ///
 /// # Errors
-/// Returns [`PostieError::ReadFileError`] if the file is unreadable, empty, or exceeds the limit.
+/// Returns [`PostieError::InputRead`] if the file is unreadable, empty, or exceeds the limit.
 pub fn load_dictionary(path: &str) -> Result<Arc<[u8]>, PostieError> {
     let data = std::fs::read(path)
-        .map_err(|e| PostieError::ReadFileError(format!("cannot read dictionary {path}: {e}")))?;
+        .map_err(|e| PostieError::InputRead(format!("cannot read dictionary {path}: {e}")))?;
     if data.is_empty() {
-        return Err(PostieError::ReadFileError(format!(
+        return Err(PostieError::InputRead(format!(
             "dictionary file {path} is empty"
         )));
     }
     if data.len() > MAX_OFFLINE_SHARED_DICT_BYTES {
-        return Err(PostieError::ReadFileError(format!(
+        return Err(PostieError::InputRead(format!(
             "dictionary file {path} exceeds {} byte limit",
             MAX_OFFLINE_SHARED_DICT_BYTES
         )));
@@ -94,7 +94,7 @@ impl LayerKind {
         } else if t.eq_ignore_ascii_case("dcb") {
             Ok(Some(Self::Dcb))
         } else {
-            Err(PostieError::ContentEncodingError(format!(
+            Err(PostieError::Decompression(format!(
                 "unsupported Content-Encoding: {t}"
             )))
         }
@@ -133,7 +133,7 @@ impl DeflateState {
                 let lim = *limits;
                 if Self::looks_like_zlib_header(&buffered) {
                     let mut zlib = HttpDecoder::new(HttpEncoding::Deflate, lim)
-                        .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                        .map_err(|e| PostieError::Decompression(e.to_string()))?;
                     if zlib.push_chunk(&buffered, out).is_ok() {
                         *self = Self::Ready(Box::new(zlib));
                         return Ok(());
@@ -142,15 +142,15 @@ impl DeflateState {
                     out.clear();
                 }
                 let mut raw = HttpDecoder::new_raw_deflate(lim)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                    .map_err(|e| PostieError::Decompression(e.to_string()))?;
                 raw.push_chunk(&buffered, out)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                    .map_err(|e| PostieError::Decompression(e.to_string()))?;
                 *self = Self::Ready(Box::new(raw));
                 Ok(())
             }
             Self::Ready(dec) => dec
                 .push_chunk(input, out)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+                .map_err(|e| PostieError::Decompression(e.to_string())),
         }
     }
 
@@ -162,15 +162,15 @@ impl DeflateState {
                 }
                 let buffered = std::mem::take(probe);
                 let mut raw = HttpDecoder::new_raw_deflate(*limits)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                    .map_err(|e| PostieError::Decompression(e.to_string()))?;
                 raw.push_chunk(&buffered, out)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                    .map_err(|e| PostieError::Decompression(e.to_string()))?;
                 raw.finish(out)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
+                    .map_err(|e| PostieError::Decompression(e.to_string()))
             }
             Self::Ready(dec) => dec
                 .finish(out)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+                .map_err(|e| PostieError::Decompression(e.to_string())),
         }
     }
 }
@@ -194,7 +194,7 @@ impl Stage {
         match self {
             Self::Sqwsh(dec) => dec
                 .push_chunk(input, out)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+                .map_err(|e| PostieError::Decompression(e.to_string())),
             Self::Deflate(state) => state.push(input, out),
             Self::SharedDict {
                 wire,
@@ -202,7 +202,7 @@ impl Stage {
                 ..
             } => {
                 if wire.len().saturating_add(input.len()) > *max_output_bytes {
-                    return Err(PostieError::ContentEncodingError(
+                    return Err(PostieError::Decompression(
                         "shared-dictionary wire payload exceeds output cap".into(),
                     ));
                 }
@@ -216,7 +216,7 @@ impl Stage {
         match self {
             Self::Sqwsh(dec) => dec
                 .finish(out)
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
+                .map_err(|e| PostieError::Decompression(e.to_string())),
             Self::Deflate(state) => state.finish(out),
             Self::SharedDict {
                 is_dcz,
@@ -232,7 +232,7 @@ impl Stage {
                 } else {
                     decode_dcb(wire, dict, *max_output_bytes)
                 }
-                .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                .map_err(|e| PostieError::Decompression(e.to_string()))?;
                 wire.clear();
                 out.extend_from_slice(&decoded);
                 Ok(())
@@ -254,7 +254,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
     /// Creates a plain pass-through writer when `compressed` is `false` or no encodings apply.
     ///
     /// # Errors
-    /// Returns [`PostieError::ContentEncodingError`] on unsupported encodings, excessive chain
+    /// Returns [`PostieError::Decompression`] on unsupported encodings, excessive chain
     /// depth, or `dcz`/`dcb` responses without a supplied dictionary.
     pub fn new(
         out: &'a mut W,
@@ -282,7 +282,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
             }
         }
         if layers.len() > MAX_ENCODING_DEPTH {
-            return Err(PostieError::ContentEncodingError(format!(
+            return Err(PostieError::Decompression(format!(
                 "Content-Encoding chain depth {} exceeds limit {MAX_ENCODING_DEPTH}",
                 layers.len()
             )));
@@ -295,7 +295,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
             let stage = match layer {
                 LayerKind::Gzip => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Gzip, limits)
-                        .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
+                        .map_err(|e| PostieError::Decompression(e.to_string()))?,
                 )),
                 LayerKind::Deflate => Stage::Deflate(DeflateState::Undecided {
                     probe: Vec::new(),
@@ -303,15 +303,15 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
                 }),
                 LayerKind::Brotli => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Brotli, limits)
-                        .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
+                        .map_err(|e| PostieError::Decompression(e.to_string()))?,
                 )),
                 LayerKind::Zstd => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Zstd, limits)
-                        .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
+                        .map_err(|e| PostieError::Decompression(e.to_string()))?,
                 )),
                 LayerKind::Dcz => {
                     let dict = dictionary.ok_or_else(|| {
-                        PostieError::ContentEncodingError(
+                        PostieError::Decompression(
                             "dcz response requires --dictionary <path>".into(),
                         )
                     })?;
@@ -324,7 +324,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
                 }
                 LayerKind::Dcb => {
                     let dict = dictionary.ok_or_else(|| {
-                        PostieError::ContentEncodingError(
+                        PostieError::Decompression(
                             "dcb response requires --dictionary <path>".into(),
                         )
                     })?;
@@ -351,8 +351,8 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
     /// Streams `data` through all decode stages and writes decoded bytes to the sink.
     ///
     /// # Errors
-    /// Returns [`PostieError::ContentEncodingError`] on corrupt input or bomb limits, or
-    /// [`PostieError::WriteError`] if the underlying sink fails.
+    /// Returns [`PostieError::Decompression`] on corrupt input or bomb limits, or
+    /// [`PostieError::OutputWrite`] if the underlying sink fails.
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<(), PostieError> {
         if data.is_empty() {
             return Ok(());
@@ -362,7 +362,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
             return self
                 .out
                 .write_all(data)
-                .map_err(|e| PostieError::WriteError(e.to_string()));
+                .map_err(|e| PostieError::OutputWrite(e.to_string()));
         }
 
         self.buf_a.clear();
@@ -378,7 +378,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
         if !self.buf_a.is_empty() {
             self.out
                 .write_all(&self.buf_a)
-                .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
         }
         Ok(())
     }
@@ -386,8 +386,8 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
     /// Finalizes all decode stages in order, verifying complete stream termination.
     ///
     /// # Errors
-    /// Returns [`PostieError::ContentEncodingError`] on truncated/corrupt streams or
-    /// [`PostieError::WriteError`] on sink errors.
+    /// Returns [`PostieError::Decompression`] on truncated/corrupt streams or
+    /// [`PostieError::OutputWrite`] on sink errors.
     pub fn finish(mut self) -> Result<(), PostieError> {
         if !self.saw_data || self.stages.is_empty() {
             return Ok(());
@@ -406,7 +406,7 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
         if !carry.is_empty() {
             self.out
                 .write_all(&carry)
-                .map_err(|e| PostieError::WriteError(e.to_string()))?;
+                .map_err(|e| PostieError::OutputWrite(e.to_string()))?;
         }
         Ok(())
     }
@@ -523,7 +523,7 @@ mod tests {
         );
         assert!(matches!(
             decode_all(&["dcz"], &dcz_wire, None, default_decode_limits()),
-            Err(PostieError::ContentEncodingError(_))
+            Err(PostieError::Decompression(_))
         ));
     }
 
@@ -541,14 +541,14 @@ mod tests {
         };
         assert!(matches!(
             decode_all(&["gzip"], &bomb, None, strict_limits),
-            Err(PostieError::ContentEncodingError(_))
+            Err(PostieError::Decompression(_))
         ));
 
         let mut out = Vec::new();
         let too_deep = vec!["gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip, gzip".to_string()];
         assert!(matches!(
             BodyDecoder::new(&mut out, &too_deep, true, None, default_decode_limits()),
-            Err(PostieError::ContentEncodingError(_))
+            Err(PostieError::Decompression(_))
         ));
     }
 }

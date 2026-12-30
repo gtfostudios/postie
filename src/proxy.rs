@@ -36,12 +36,12 @@ impl ProxyConfig {
     /// Parses a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`, or bare `host[:port]`).
     ///
     /// # Errors
-    /// Returns [`PostieError::UnsupportedProtocol`] for unsupported proxy schemes or
-    /// [`PostieError::UrlMalformat`] for malformed addresses.
+    /// Returns [`PostieError::UnsupportedScheme`] for unsupported proxy schemes or
+    /// [`PostieError::InvalidUrl`] for malformed addresses.
     pub fn parse(raw: &str) -> Result<Self, PostieError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "empty or control character in proxy URL".into(),
             ));
         }
@@ -53,7 +53,7 @@ impl ProxyConfig {
                 "https" => (ProxyScheme::Https, 443),
                 "socks5" => (ProxyScheme::Socks5, 1080),
                 "socks5h" => (ProxyScheme::Socks5h, 1080),
-                _ => return Err(PostieError::UnsupportedProtocol(s)),
+                _ => return Err(PostieError::UnsupportedScheme(s)),
             };
             (ps, dp, &trimmed[idx + 3..])
         } else {
@@ -81,7 +81,7 @@ impl ProxyConfig {
     /// Passing `--proxy ""` explicitly disables all environment proxies.
     ///
     /// # Errors
-    /// Returns [`PostieError::UnsupportedProtocol`] or [`PostieError::UrlMalformat`] if a
+    /// Returns [`PostieError::UnsupportedScheme`] or [`PostieError::InvalidUrl`] if a
     /// selected proxy URL is invalid.
     pub fn resolve_for_url(
         target_url: &Url,
@@ -118,12 +118,20 @@ impl ProxyConfig {
         Ok(Some(cfg))
     }
 
-    /// Returns Base64-encoded credentials for `Proxy-Authorization: Basic`.
+    /// Returns `Basic <base64>` Proxy-Authorization value if proxy credentials were supplied.
     #[must_use]
-    pub fn basic_auth_b64(&self) -> Option<String> {
+    pub fn basic_auth_header(&self) -> Option<String> {
         self.userinfo
             .as_deref()
-            .map(|u| base64::encode(u.as_bytes()))
+            .map(|u| format!("Basic {}", base64::encode(u.as_bytes())))
+    }
+
+    /// Returns `(username, password)` parsed from proxy userinfo (`user:pass` or `user`).
+    #[must_use]
+    pub fn credentials(&self) -> Option<(&str, &str)> {
+        self.userinfo
+            .as_deref()
+            .map(|u| u.split_once(':').unwrap_or((u, "")))
     }
 
     /// Returns `true` when this proxy uses HTTP absolute-form forwarding (plain `http://` target).
@@ -135,8 +143,8 @@ impl ProxyConfig {
     /// Connects TCP to the proxy server using Happy Eyeballs v2.
     ///
     /// # Errors
-    /// Returns [`PostieError::CouldntResolveHost`], [`PostieError::OperationTimedOut`],
-    /// or [`PostieError::CouldntConnect`].
+    /// Returns [`PostieError::DnsFailed`], [`PostieError::Timeout`],
+    /// or [`PostieError::ConnectFailed`].
     pub fn connect_tcp(
         &self,
         connect_timeout: Option<std::time::Duration>,
@@ -144,10 +152,10 @@ impl ProxyConfig {
     ) -> Result<(TcpStream, SocketAddr), PostieError> {
         let addrs: Vec<SocketAddr> = (self.host.as_str(), self.port)
             .to_socket_addrs()
-            .map_err(|_| PostieError::CouldntResolveHost(self.host.clone()))?
+            .map_err(|_| PostieError::DnsFailed(self.host.clone()))?
             .collect();
         if addrs.is_empty() {
-            return Err(PostieError::CouldntResolveHost(self.host.clone()));
+            return Err(PostieError::DnsFailed(self.host.clone()));
         }
         eyeballs::connect_happy_eyeballs(&addrs, connect_timeout, deadline)
     }
@@ -212,31 +220,42 @@ pub fn matches_no_proxy(target_url: &Url, no_proxy: &str) -> bool {
     false
 }
 
-/// Sends an HTTP `CONNECT host:port HTTP/1.1` tunnel request over `stream` and verifies `2xx`.
+/// Outcome of an HTTP `CONNECT` tunnel attempt.
+#[derive(Debug, Clone)]
+pub enum ConnectOutcome {
+    /// Proxy returned `2xx` and the tunnel is live.
+    Established,
+    /// Proxy returned `407 Proxy Authentication Required` with a selectable RFC 7616 Digest challenge.
+    DigestChallenge(crate::digest::DigestChallenge),
+}
+
+/// Formats `host:port` authority (bracketing IPv6 literals) for HTTP `CONNECT`.
+#[must_use]
+pub fn format_connect_authority(target_host: &str, target_port: u16) -> String {
+    if target_host.contains(':') {
+        format!("[{target_host}]:{target_port}")
+    } else {
+        format!("{target_host}:{target_port}")
+    }
+}
+
+/// Sends an HTTP `CONNECT host:port HTTP/1.1` tunnel request over `stream` and verifies `2xx`,
+/// or returns [`ConnectOutcome::DigestChallenge`] on `407` with `Proxy-Authenticate: Digest`.
 ///
 /// # Errors
-/// Returns [`PostieError::CouldntConnect`] on non-2xx tunnel rejection, or
-/// [`PostieError::OperationTimedOut`] / [`PostieError::RecvError`] on I/O errors.
+/// Returns [`PostieError::ConnectFailed`] on non-2xx tunnel rejection, or
+/// [`PostieError::Timeout`] / [`PostieError::TransportIo`] on I/O errors.
 pub fn http_connect_tunnel<S: Read + Write>(
     stream: &mut S,
     target_host: &str,
     target_port: u16,
-    proxy_auth_b64: Option<&str>,
-) -> Result<(), PostieError> {
+    proxy_auth_header: Option<&str>,
+) -> Result<ConnectOutcome, PostieError> {
+    let authority = format_connect_authority(target_host, target_port);
     let mut req = String::with_capacity(128);
-    if target_host.contains(':') {
-        let _ = write!(
-            req,
-            "CONNECT [{target_host}]:{target_port} HTTP/1.1\r\nHost: [{target_host}]:{target_port}\r\n"
-        );
-    } else {
-        let _ = write!(
-            req,
-            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-        );
-    }
-    if let Some(b64) = proxy_auth_b64 {
-        let _ = write!(req, "Proxy-Authorization: Basic {b64}\r\n");
+    let _ = write!(req, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_auth_header {
+        let _ = write!(req, "Proxy-Authorization: {auth}\r\n");
     }
     req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
 
@@ -252,14 +271,14 @@ pub fn http_connect_tunnel<S: Read + Write>(
     loop {
         match stream.read(&mut byte) {
             Ok(0) => {
-                return Err(PostieError::CouldntConnect(
+                return Err(PostieError::ConnectFailed(
                     "proxy closed connection during CONNECT".into(),
                 ));
             }
             Ok(_) => {
                 resp.push(byte[0]);
                 if resp.len() > 32 * 1024 {
-                    return Err(PostieError::CouldntConnect(
+                    return Err(PostieError::ConnectFailed(
                         "proxy CONNECT response header too large".into(),
                     ));
                 }
@@ -272,41 +291,25 @@ pub fn http_connect_tunnel<S: Read + Write>(
         }
     }
 
-    let head = parse_response_head(&resp)?;
-    if !(200..=299).contains(&head.status_code) {
-        return Err(PostieError::CouldntConnect(format!(
-            "proxy CONNECT failed with HTTP {}",
-            head.status_code
-        )));
-    }
-    Ok(())
+    classify_connect_response(&resp)
 }
 
 /// Fast `TcpStream` HTTP `CONNECT` tunnel using `MSG_PEEK` to read headers in 1–2 syscalls
 /// instead of 1 byte per `read()`, while guaranteeing zero over-read into TLS `ServerHello`.
 ///
 /// # Errors
-/// Returns [`PostieError::CouldntConnect`] or [`PostieError::OperationTimedOut`].
+/// Returns [`PostieError::ConnectFailed`] or [`PostieError::Timeout`].
 pub fn http_connect_tunnel_tcp(
     stream: &mut TcpStream,
     target_host: &str,
     target_port: u16,
-    proxy_auth_b64: Option<&str>,
-) -> Result<(), PostieError> {
+    proxy_auth_header: Option<&str>,
+) -> Result<ConnectOutcome, PostieError> {
+    let authority = format_connect_authority(target_host, target_port);
     let mut req = String::with_capacity(128);
-    if target_host.contains(':') {
-        let _ = write!(
-            req,
-            "CONNECT [{target_host}]:{target_port} HTTP/1.1\r\nHost: [{target_host}]:{target_port}\r\n"
-        );
-    } else {
-        let _ = write!(
-            req,
-            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
-        );
-    }
-    if let Some(b64) = proxy_auth_b64 {
-        let _ = write!(req, "Proxy-Authorization: Basic {b64}\r\n");
+    let _ = write!(req, "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+    if let Some(auth) = proxy_auth_header {
+        let _ = write!(req, "Proxy-Authorization: {auth}\r\n");
     }
     req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
 
@@ -320,7 +323,7 @@ pub fn http_connect_tunnel_tcp(
     loop {
         let peeked = match stream.peek(&mut peek_buf) {
             Ok(0) => {
-                return Err(PostieError::CouldntConnect(
+                return Err(PostieError::ConnectFailed(
                     "proxy closed connection during CONNECT".into(),
                 ));
             }
@@ -339,7 +342,7 @@ pub fn http_connect_tunnel_tcp(
             None => (peeked, false),
         };
         if resp.len() + take > 32 * 1024 {
-            return Err(PostieError::CouldntConnect(
+            return Err(PostieError::ConnectFailed(
                 "proxy CONNECT response header too large".into(),
             ));
         }
@@ -350,7 +353,7 @@ pub fn http_connect_tunnel_tcp(
         while filled < take {
             match stream.read(&mut resp[old_len + filled..old_len + take]) {
                 Ok(0) => {
-                    return Err(PostieError::CouldntConnect(
+                    return Err(PostieError::ConnectFailed(
                         "proxy closed connection during CONNECT".into(),
                     ));
                 }
@@ -364,14 +367,25 @@ pub fn http_connect_tunnel_tcp(
         }
     }
 
-    let head = parse_response_head(&resp)?;
-    if !(200..=299).contains(&head.status_code) {
-        return Err(PostieError::CouldntConnect(format!(
-            "proxy CONNECT failed with HTTP {}",
-            head.status_code
-        )));
+    classify_connect_response(&resp)
+}
+
+fn classify_connect_response(resp: &[u8]) -> Result<ConnectOutcome, PostieError> {
+    let head = parse_response_head(resp)?;
+    if (200..=299).contains(&head.status_code) {
+        return Ok(ConnectOutcome::Established);
     }
-    Ok(())
+    if head.status_code == 407 {
+        if let Some(chal) = crate::digest::DigestChallenge::select_from_headers(
+            head.headers_named("Proxy-Authenticate"),
+        ) {
+            return Ok(ConnectOutcome::DigestChallenge(chal));
+        }
+    }
+    Err(PostieError::ConnectFailed(format!(
+        "proxy CONNECT failed with HTTP {}",
+        head.status_code
+    )))
 }
 
 /// Performs an RFC 1928 SOCKS5 handshake (plus optional RFC 1929 username/password auth).
@@ -381,8 +395,8 @@ pub fn http_connect_tunnel_tcp(
 /// `ATYP=0x01` (IPv4) or `ATYP=0x04` (IPv6).
 ///
 /// # Errors
-/// Returns [`PostieError::CouldntResolveHost`], [`PostieError::CouldntConnect`], or
-/// [`PostieError::OperationTimedOut`].
+/// Returns [`PostieError::DnsFailed`], [`PostieError::ConnectFailed`], or
+/// [`PostieError::Timeout`].
 pub fn socks5_handshake<S: Read + Write>(
     stream: &mut S,
     target_host: &str,
@@ -409,7 +423,7 @@ pub fn socks5_handshake<S: Read + Write>(
     let mut method_sel = [0u8; 2];
     read_exact_tunnel(stream, &mut method_sel, "SOCKS5 method reply")?;
     if method_sel[0] != 0x05 {
-        return Err(PostieError::CouldntConnect(
+        return Err(PostieError::ConnectFailed(
             "invalid SOCKS5 version in greeting reply".into(),
         ));
     }
@@ -419,7 +433,7 @@ pub fn socks5_handshake<S: Read + Write>(
         0x00 => {}
         0x02 => {
             let Some((user, pass)) = creds else {
-                return Err(PostieError::CouldntConnect(
+                return Err(PostieError::ConnectFailed(
                     "SOCKS5 proxy requires username/password".into(),
                 ));
             };
@@ -442,18 +456,18 @@ pub fn socks5_handshake<S: Read + Write>(
             let mut auth_reply = [0u8; 2];
             read_exact_tunnel(stream, &mut auth_reply, "SOCKS5 auth reply")?;
             if auth_reply[1] != 0x00 {
-                return Err(PostieError::CouldntConnect(
+                return Err(PostieError::ConnectFailed(
                     "SOCKS5 authentication rejected".into(),
                 ));
             }
         }
         0xff => {
-            return Err(PostieError::CouldntConnect(
+            return Err(PostieError::ConnectFailed(
                 "SOCKS5 proxy rejected all auth methods".into(),
             ));
         }
         other => {
-            return Err(PostieError::CouldntConnect(format!(
+            return Err(PostieError::ConnectFailed(format!(
                 "unsupported SOCKS5 auth method: 0x{other:02x}"
             )));
         }
@@ -466,7 +480,7 @@ pub fn socks5_handshake<S: Read + Write>(
         append_socks5_ip(&mut req, ip);
     } else if remote_dns {
         if target_host.len() > 255 {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "target hostname exceeds SOCKS5 255-byte limit".into(),
             ));
         }
@@ -476,9 +490,9 @@ pub fn socks5_handshake<S: Read + Write>(
     } else {
         let addr = (target_host, target_port)
             .to_socket_addrs()
-            .map_err(|_| PostieError::CouldntResolveHost(target_host.to_string()))?
+            .map_err(|_| PostieError::DnsFailed(target_host.to_string()))?
             .next()
-            .ok_or_else(|| PostieError::CouldntResolveHost(target_host.to_string()))?;
+            .ok_or_else(|| PostieError::DnsFailed(target_host.to_string()))?;
         append_socks5_ip(&mut req, addr.ip());
     }
     req.extend_from_slice(&target_port.to_be_bytes());
@@ -491,12 +505,12 @@ pub fn socks5_handshake<S: Read + Write>(
     let mut hdr = [0u8; 4];
     read_exact_tunnel(stream, &mut hdr, "SOCKS5 CONNECT reply")?;
     if hdr[0] != 0x05 {
-        return Err(PostieError::CouldntConnect(
+        return Err(PostieError::ConnectFailed(
             "invalid SOCKS5 version in CONNECT reply".into(),
         ));
     }
     if hdr[1] != 0x00 {
-        return Err(PostieError::CouldntConnect(format!(
+        return Err(PostieError::ConnectFailed(format!(
             "SOCKS5 CONNECT failed (reply code 0x{:02x})",
             hdr[1]
         )));
@@ -510,7 +524,7 @@ pub fn socks5_handshake<S: Read + Write>(
             usize::from(len_b[0]) + 2
         }
         other => {
-            return Err(PostieError::CouldntConnect(format!(
+            return Err(PostieError::ConnectFailed(format!(
                 "invalid SOCKS5 ATYP in reply: 0x{other:02x}"
             )));
         }
@@ -541,7 +555,7 @@ fn read_exact_tunnel<S: Read>(
     while !buf.is_empty() {
         match stream.read(buf) {
             Ok(0) => {
-                return Err(PostieError::CouldntConnect(format!(
+                return Err(PostieError::ConnectFailed(format!(
                     "proxy closed connection during {stage}"
                 )));
             }
@@ -558,9 +572,9 @@ fn map_tunnel_io_err(stage: &str, e: io::Error) -> PostieError {
         e.kind(),
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
     ) {
-        PostieError::OperationTimedOut(format!("{stage} timed out"))
+        PostieError::Timeout(format!("{stage} timed out"))
     } else {
-        PostieError::CouldntConnect(format!("{stage}: {e}"))
+        PostieError::ConnectFailed(format!("{stage}: {e}"))
     }
 }
 
@@ -577,12 +591,12 @@ fn env_var_first(names: &[&str]) -> Option<String> {
 
 fn parse_proxy_host_port(hostport: &str, default_port: u16) -> Result<(String, u16), PostieError> {
     if hostport.is_empty() {
-        return Err(PostieError::UrlMalformat("missing proxy host".into()));
+        return Err(PostieError::InvalidUrl("missing proxy host".into()));
     }
     if let Some(rest) = hostport.strip_prefix('[') {
         let close = rest
             .find(']')
-            .ok_or_else(|| PostieError::UrlMalformat("unclosed IPv6 proxy host".into()))?;
+            .ok_or_else(|| PostieError::InvalidUrl("unclosed IPv6 proxy host".into()))?;
         let host = &rest[..close];
         let after = &rest[close + 1..];
         let port = if after.is_empty() {
@@ -591,22 +605,22 @@ fn parse_proxy_host_port(hostport: &str, default_port: u16) -> Result<(String, u
             p.parse::<u16>()
                 .ok()
                 .filter(|&n| n > 0)
-                .ok_or_else(|| PostieError::UrlMalformat(format!("invalid proxy port: {p}")))?
+                .ok_or_else(|| PostieError::InvalidUrl(format!("invalid proxy port: {p}")))?
         } else {
-            return Err(PostieError::UrlMalformat(
+            return Err(PostieError::InvalidUrl(
                 "invalid proxy IPv6 syntax".into(),
             ));
         };
         Ok((host.to_string(), port))
     } else if let Some((h, p)) = hostport.rsplit_once(':') {
         if h.is_empty() || h.contains(':') {
-            return Err(PostieError::UrlMalformat("invalid proxy host:port".into()));
+            return Err(PostieError::InvalidUrl("invalid proxy host:port".into()));
         }
         let port = p
             .parse::<u16>()
             .ok()
             .filter(|&n| n > 0)
-            .ok_or_else(|| PostieError::UrlMalformat(format!("invalid proxy port: {p}")))?;
+            .ok_or_else(|| PostieError::InvalidUrl(format!("invalid proxy port: {p}")))?;
         Ok((h.to_string(), port))
     } else {
         Ok((hostport.to_string(), default_port))

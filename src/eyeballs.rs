@@ -55,8 +55,8 @@ pub fn interleave_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
 /// lists connect directly without spawning a thread.
 ///
 /// # Errors
-/// Returns [`PostieError::OperationTimedOut`] if the connect deadline expires, or
-/// [`PostieError::CouldntConnect`] if all candidate addresses fail.
+/// Returns [`PostieError::Timeout`] if the connect deadline expires, or
+/// [`PostieError::ConnectFailed`] if all candidate addresses fail.
 pub fn connect_happy_eyeballs(
     addrs: &[SocketAddr],
     connect_timeout: Option<Duration>,
@@ -68,7 +68,7 @@ pub fn connect_happy_eyeballs(
 /// Same as [`connect_happy_eyeballs`] with a configurable stagger delay (useful for tests).
 ///
 /// # Errors
-/// Returns [`PostieError::OperationTimedOut`] or [`PostieError::CouldntConnect`].
+/// Returns [`PostieError::Timeout`] or [`PostieError::ConnectFailed`].
 pub fn connect_happy_eyeballs_with_delay(
     addrs: &[SocketAddr],
     connect_timeout: Option<Duration>,
@@ -76,7 +76,7 @@ pub fn connect_happy_eyeballs_with_delay(
     attempt_delay: Duration,
 ) -> Result<(TcpStream, SocketAddr), PostieError> {
     if addrs.is_empty() {
-        return Err(PostieError::CouldntConnect("no reachable address".into()));
+        return Err(PostieError::ConnectFailed("no reachable address".into()));
     }
 
     let now = Instant::now();
@@ -89,7 +89,7 @@ pub fn connect_happy_eyeballs_with_delay(
 
     if let Some(dl) = overall_deadline {
         if now >= dl {
-            return Err(PostieError::OperationTimedOut(
+            return Err(PostieError::Timeout(
                 "connection timed out".into(),
             ));
         }
@@ -109,10 +109,13 @@ pub fn connect_happy_eyeballs_with_delay(
                 let _ = stream.set_nodelay(true);
                 Ok((stream, addr))
             }
-            Err(e) if is_timeout_err(&e) => Err(PostieError::OperationTimedOut(
+            Err(e) if is_timeout_err(&e) => Err(PostieError::Timeout(
                 "connection timed out".into(),
             )),
-            Err(e) => Err(PostieError::CouldntConnect(e.to_string())),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                Err(PostieError::ConnectRefused(e.to_string()))
+            }
+            Err(e) => Err(PostieError::ConnectFailed(e.to_string())),
         };
     }
 
@@ -129,7 +132,7 @@ pub fn connect_happy_eyeballs_with_delay(
         let now = Instant::now();
         if let Some(dl) = overall_deadline {
             if now >= dl {
-                return Err(PostieError::OperationTimedOut(
+                return Err(PostieError::Timeout(
                     "connection timed out".into(),
                 ));
             }
@@ -190,7 +193,7 @@ pub fn connect_happy_eyeballs_with_delay(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(dl) = overall_deadline {
                     if Instant::now() >= dl {
-                        return Err(PostieError::OperationTimedOut(
+                        return Err(PostieError::Timeout(
                             "connection timed out".into(),
                         ));
                     }
@@ -201,12 +204,19 @@ pub fn connect_happy_eyeballs_with_delay(
     }
 
     if saw_timeout {
-        Err(PostieError::OperationTimedOut(
+        Err(PostieError::Timeout(
             "connection timed out".into(),
         ))
     } else {
+        let is_refused = last_err
+            .as_ref()
+            .is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused);
         let msg = last_err.map_or_else(|| "no reachable address".into(), |e| e.to_string());
-        Err(PostieError::CouldntConnect(msg))
+        if is_refused {
+            Err(PostieError::ConnectRefused(msg))
+        } else {
+            Err(PostieError::ConnectFailed(msg))
+        }
     }
 }
 

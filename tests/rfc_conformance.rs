@@ -529,8 +529,9 @@ fn cookies_dump_header_stat_json_get_form_upload_retry_and_fail_with_body() {
         "cookie200:1:text/plain"
     );
     let stderr1 = String::from_utf8(o1.stderr).unwrap();
-    assert!(stderr1.contains("DNS Lookup"));
-    assert!(stderr1.contains("starttransfer:"));
+    assert!(stderr1.contains("postie timing"));
+    assert!(stderr1.contains("DNS"));
+    assert!(stderr1.contains("Total"));
     assert!(stderr1.contains("> GET /start"));
     assert!(fs::read_to_string(jar.path()).unwrap().contains("sess\t42"));
     assert!(fs::read_to_string(hdr_dump.path())

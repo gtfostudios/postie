@@ -30,7 +30,7 @@
 | `--json <data>` | Supported | Sets `Content-Type: application/json`, `Accept: application/json`, and `POST` |
 | `-G`, `--get` | Supported | Appends `-d` data onto the URL query string and uses `GET` |
 | `-F`, `--form <spec>` | Supported | `name=val` and `name=@file[;type=...;filename=...]` multipart encoding |
-| `-T`, `--upload-file <f>` | Supported | `PUT` streaming in 16 KiB chunks on both HTTP/1.x and HTTP/2 (`-` reads stdin) |
+| `-T`, `--upload-file <f>` | Supported | `PUT` streaming in 64 KiB chunks on HTTP/1.x and streaming frames on HTTP/2 (`-` reads stdin) |
 | `-o`, `--output <file>` | Supported | Lazy open so `-f` never clobbers target; rewind/truncate safe on mid-body retry; `/dev/null` (`NUL` / `\\.\nul` on Windows) discards |
 | `-O`, `--remote-name` | Supported | Uses URL path basename |
 | `-C`, `--continue-at <off\|->` | Supported | Auto-resume (`Range: bytes=<offset>-`, `206` append, `200` restart, `416` complete check) |
@@ -42,22 +42,25 @@
 | `--compressed` | Supported | Advertises & decodes `gzip, deflate, br, zstd` via `sqwsh::http` with stacked chains, raw-DEFLATE fallback, and bomb limits |
 | `--dictionary <file>` | Supported | RFC 9842 shared-dictionary decoding (`dcb`, `dcz`) and `Available-Dictionary` header |
 | `-x`, `--proxy <url>` | Supported | `http://`, `https://`, `socks5://`, `socks5h://` (remote DNS `ATYP=0x03`); honors `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` |
-| `--proxy-user <u:p>` | Supported | Proxy Basic or RFC 1929 SOCKS5 credentials |
+| `--proxy-user <u:p>` | Supported | Proxy Basic, RFC 7616 `Proxy-Authenticate: Digest` (forwarding + `CONNECT`), or RFC 1929 SOCKS5 credentials |
+| `--proxy-digest` | Supported | Skips proactive Basic auth to the proxy and authenticates strictly via RFC 7616 Digest on `407` |
 | `--noproxy <list>` | Supported | Comma-separated `*`, host, domain suffix, `host:port`, and IPv4/IPv6 CIDR bypass list |
 | `--resolve <h:p:addr>` | Supported | Repeatable; supports `+` prefix, `*` wildcard host, IPv6 `[::1]`, comma lists |
 | `--http1.0`, `--http1.1` | Supported | Forces HTTP/1.0 or HTTP/1.1 (restricts TLS ALPN to `http/1.1`) |
 | `--http2` | Supported | Offers ALPN `h2,http/1.1` on HTTPS; strict stream-0 checks, trailer capture & validation, connection reuse, streaming uploads |
 | `--http2-prior-knowledge` | Supported | Speaks cleartext HTTP/2 (`h2c`) directly |
 | `-k`, `--insecure` | Supported | Disables TLS certificate verification |
-| `--cacert <file>` | Supported | Loads PEM CA bundle; also honors `CURL_CA_BUNDLE` and `SSL_CERT_FILE` |
+| `--cacert <file>` | Supported | Loads PEM CA bundle; also honors `POSTIE_CA_BUNDLE` and `SSL_CERT_FILE` |
 | `--cert <file>` | Supported | Client TLS certificate (PEM) for mTLS; reads embedded private key if `--key` is omitted |
 | `--key <file>` | Supported | Client TLS private key (PKCS#8, PKCS#1 RSA, or SEC1 EC PEM) for mTLS |
 | `-4`, `--ipv4`, `-6`, `--ipv6` | Supported | Filters resolved addresses by IP family |
 | `--connect-timeout <s>` | Supported | Fractional seconds allowed; honored across Happy Eyeballs v2 (RFC 8305) racing |
 | `-m`, `--max-time <s>` | Supported | Deadline covering TCP racing, proxy tunnel, TLS, HTTP/1.x, HTTP/2, and retry sleep (OS DNS is synchronous) |
-| `--retry <n>` | Supported | Retries connect/timeout/empty/recv errors and HTTP `408,429,500,502,503,504`; honors `Retry-After` (delta-seconds & HTTP-date); safe mid-body rewind/stdout guard |
+| `--retry <n>` | Supported | Retries transient errors (timeout, empty/recv I/O, non-refused connect, HTTP `408,429,500,502,503,504`); honors `Retry-After` (delta-seconds & HTTP-date); safe mid-body rewind/stdout guard |
 | `--retry-delay <s>` | Supported | Fixed delay (overrides `Retry-After`; defaults to exponential backoff capped at 16s) |
-| `--stat` | `postie` extra | Prints `httpstat`-style timing waterfall on stderr (`NO_COLOR` respected) |
+| `--retry-connrefused` | Supported | Also retries `ECONNREFUSED` connection errors when `--retry` is set |
+| `--retry-all-errors` | Supported | Retries any transfer error or HTTP `>= 400` response when `--retry` is set |
+| `--stat` | `postie` extra | Prints proportional Gantt timing timeline on stderr (`NO_COLOR` respected) |
 | `-V`, `--version`, `-h`, `--help` | Supported | Exits `0` without requiring a URL |
 
 ## `--write-out` Variables
@@ -91,7 +94,7 @@ Supported variables: `%{http_code}`, `%{response_code}`, `%{http_version}`, `%{s
 ## Intentional Deltas from curl
 
 - **Strict X.509 end-entity validation:** `rustls-webpki` rejects bare self-signed leaf certificates generated with `basicConstraints=CA:TRUE` (such as plain `openssl req -x509` without a separate CA or `CA:FALSE`), returning exit `60` (`CaUsedAsEndEntity`). Sign local test leaves from a CA with `CA:FALSE` or pass `-k`.
-- **Bundled Mozilla root store:** Uses compiled-in `webpki-roots` rather than parsing `/etc/ssl/certs` on every invocation. Pass `--cacert`, `CURL_CA_BUNDLE`, or `SSL_CERT_FILE` for private CAs.
+- **Bundled Mozilla root store:** Uses compiled-in `webpki-roots` rather than parsing `/etc/ssl/certs` on every invocation. Pass `--cacert`, `POSTIE_CA_BUNDLE`, or `SSL_CERT_FILE` for private CAs.
 - **Single-URL CLI:** One URL per invocation; multiple URLs on one command line exit `2`.
 - **HTTP/2 server push disabled:** Sends `SETTINGS_ENABLE_PUSH = 0`.
 - **Cross-origin redirect hygiene:** Strips `Authorization` and `Cookie` headers whenever scheme, host, or port changes.
