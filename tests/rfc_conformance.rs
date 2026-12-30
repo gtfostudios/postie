@@ -257,6 +257,22 @@ fn h2c_prior_knowledge_continuation_ping_and_flow_control() {
     h.join().unwrap();
 }
 
+fn read_until_h2_headers(s: &mut impl Read) {
+    loop {
+        let (ft, _, _, _) = read_h2_frame(s);
+        if ft == 0x1 {
+            break;
+        }
+    }
+}
+
+fn close_gracefully(s: &mut std::net::TcpStream) {
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let mut drain = [0u8; 64];
+    while matches!(s.read(&mut drain), Ok(n) if n > 0) {}
+}
+
 #[test]
 fn h2_rst_stream_exit_92_and_goaway_exit_16() {
     // RST_STREAM -> exit 92
@@ -266,9 +282,9 @@ fn h2_rst_stream_exit_92_and_goaway_exit_16() {
         let (mut s, _) = l1.accept().unwrap();
         let mut p = [0u8; 24];
         s.read_exact(&mut p).unwrap();
-        let _ = read_h2_frame(&mut s);
-        let _ = read_h2_frame(&mut s);
+        read_until_h2_headers(&mut s);
         write_h2_frame(&mut s, 0x3, 0, 1, &2u32.to_be_bytes());
+        close_gracefully(&mut s);
     });
     let out1 = postie_cmd()
         .args(["-s", "--http2-prior-knowledge", &format!("http://{a1}/rst")])
@@ -284,12 +300,12 @@ fn h2_rst_stream_exit_92_and_goaway_exit_16() {
         let (mut s, _) = l2.accept().unwrap();
         let mut p = [0u8; 24];
         s.read_exact(&mut p).unwrap();
-        let _ = read_h2_frame(&mut s);
-        let _ = read_h2_frame(&mut s);
+        read_until_h2_headers(&mut s);
         let mut goaway = [0u8; 8];
         goaway[0..4].copy_from_slice(&0u32.to_be_bytes());
         goaway[4..8].copy_from_slice(&1u32.to_be_bytes());
         write_h2_frame(&mut s, 0x7, 0, 0, &goaway);
+        close_gracefully(&mut s);
     });
     let out2 = postie_cmd()
         .args([
@@ -626,8 +642,7 @@ fn h2_trailers_early_hints_compressed_and_redirect() {
         let (mut s, _) = l1.accept().unwrap();
         let mut p = [0u8; 24];
         s.read_exact(&mut p).unwrap();
-        let _ = read_h2_frame(&mut s); // SETTINGS
-        let _ = read_h2_frame(&mut s); // HEADERS
+        read_until_h2_headers(&mut s);
 
         let hints =
             encode_h2_resp_headers(&[(":status", "103"), ("link", "</style.css>; rel=preload")]);
@@ -673,21 +688,22 @@ fn h2_trailers_early_hints_compressed_and_redirect() {
         let (mut s1, _) = l2.accept().unwrap();
         let mut p = [0u8; 24];
         s1.read_exact(&mut p).unwrap();
-        let _ = read_h2_frame(&mut s1);
-        let _ = read_h2_frame(&mut s1);
+        read_until_h2_headers(&mut s1);
         let redir = encode_h2_resp_headers(&[(":status", "302"), ("location", "/done")]);
         write_h2_frame(&mut s1, 0x1, 0x05, 1, &redir);
-        drop(s1);
+        // Send GOAWAY or close gracefully so client reconnects cleanly on hop 2 (no Windows RST).
+        let mut goaway = [0u8; 8];
+        goaway[0..4].copy_from_slice(&1u32.to_be_bytes());
+        write_h2_frame(&mut s1, 0x7, 0, 0, &goaway);
+        close_gracefully(&mut s1);
         // Hop 2
         let (mut s2, _) = l2.accept().unwrap();
         s2.read_exact(&mut p).unwrap();
-        let _ = read_h2_frame(&mut s2);
-        let _ = read_h2_frame(&mut s2);
+        read_until_h2_headers(&mut s2);
         let ok = encode_h2_resp_headers(&[(":status", "200")]);
         write_h2_frame(&mut s2, 0x1, 0x04, 1, &ok);
         write_h2_frame(&mut s2, 0x0, 0x01, 1, b"h2-redirected");
-        let mut drain = [0u8; 64];
-        while matches!(s2.read(&mut drain), Ok(n) if n > 0) {}
+        close_gracefully(&mut s2);
     });
 
     let o2 = postie_cmd()
