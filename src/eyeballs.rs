@@ -89,9 +89,7 @@ pub fn connect_happy_eyeballs_with_delay(
 
     if let Some(dl) = overall_deadline {
         if now >= dl {
-            return Err(PostieError::Timeout(
-                "connection timed out".into(),
-            ));
+            return Err(PostieError::Timeout("connection timed out".into()));
         }
     }
 
@@ -109,9 +107,9 @@ pub fn connect_happy_eyeballs_with_delay(
                 let _ = stream.set_nodelay(true);
                 Ok((stream, addr))
             }
-            Err(e) if is_timeout_err(&e) => Err(PostieError::Timeout(
-                "connection timed out".into(),
-            )),
+            Err(e) if is_timeout_err(&e) => {
+                Err(PostieError::Timeout("connection timed out".into()))
+            }
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 Err(PostieError::ConnectRefused(e.to_string()))
             }
@@ -132,9 +130,7 @@ pub fn connect_happy_eyeballs_with_delay(
         let now = Instant::now();
         if let Some(dl) = overall_deadline {
             if now >= dl {
-                return Err(PostieError::Timeout(
-                    "connection timed out".into(),
-                ));
+                return Err(PostieError::Timeout("connection timed out".into()));
             }
         }
 
@@ -193,9 +189,7 @@ pub fn connect_happy_eyeballs_with_delay(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(dl) = overall_deadline {
                     if Instant::now() >= dl {
-                        return Err(PostieError::Timeout(
-                            "connection timed out".into(),
-                        ));
+                        return Err(PostieError::Timeout("connection timed out".into()));
                     }
                 }
             }
@@ -204,9 +198,7 @@ pub fn connect_happy_eyeballs_with_delay(
     }
 
     if saw_timeout {
-        Err(PostieError::Timeout(
-            "connection timed out".into(),
-        ))
+        Err(PostieError::Timeout("connection timed out".into()))
     } else {
         let is_refused = last_err
             .as_ref()

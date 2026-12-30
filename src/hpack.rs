@@ -264,7 +264,9 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
     for &byte in data {
         let hi = dfa.trans[state][(byte >> 4) as usize];
         if hi.flags & FLAG_FAIL != 0 {
-            return Err(PostieError::Http2Protocol("HPACK EOS symbol in string".into()));
+            return Err(PostieError::Http2Protocol(
+                "HPACK EOS symbol in string".into(),
+            ));
         }
         if hi.flags & FLAG_SYM != 0 {
             out.push(hi.sym);
@@ -273,7 +275,9 @@ pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
 
         let lo = dfa.trans[state][(byte & 0x0f) as usize];
         if lo.flags & FLAG_FAIL != 0 {
-            return Err(PostieError::Http2Protocol("HPACK EOS symbol in string".into()));
+            return Err(PostieError::Http2Protocol(
+                "HPACK EOS symbol in string".into(),
+            ));
         }
         if lo.flags & FLAG_SYM != 0 {
             out.push(lo.sym);
@@ -357,7 +361,9 @@ impl Decoder {
 
     fn lookup(&self, index: usize) -> Result<(Vec<u8>, Vec<u8>), PostieError> {
         if index == 0 {
-            return Err(PostieError::Http2Protocol("HPACK index 0 is invalid".into()));
+            return Err(PostieError::Http2Protocol(
+                "HPACK index 0 is invalid".into(),
+            ));
         }
         if index <= STATIC_TABLE.len() {
             let (k, v) = STATIC_TABLE[index - 1];
@@ -372,7 +378,9 @@ impl Decoder {
     /// Looks up strictly the header name without cloning the value (avoids wasted alloc on literals).
     fn lookup_name(&self, index: usize) -> Result<Vec<u8>, PostieError> {
         if index == 0 {
-            return Err(PostieError::Http2Protocol("HPACK index 0 is invalid".into()));
+            return Err(PostieError::Http2Protocol(
+                "HPACK index 0 is invalid".into(),
+            ));
         }
         if index <= STATIC_TABLE.len() {
             return Ok(STATIC_TABLE[index - 1].0.to_vec());

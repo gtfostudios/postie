@@ -367,9 +367,7 @@ fn ensure_buffered<S: Read, T: FnMut(Option<Duration>)>(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::Timeout(
-                    "HTTP/2 read timed out".into(),
-                ));
+                return Err(PostieError::Timeout("HTTP/2 read timed out".into()));
             }
             Err(e) => return Err(PostieError::Http2Protocol(e.to_string())),
         }
@@ -417,9 +415,7 @@ fn write_all_mapped<S: Write>(stream: &mut S, mut data: &[u8]) -> Result<(), Pos
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::Timeout(
-                    "HTTP/2 write timed out".into(),
-                ));
+                return Err(PostieError::Timeout("HTTP/2 write timed out".into()));
             }
             Err(e) => return Err(PostieError::Http2Protocol(e.to_string())),
         }
@@ -534,7 +530,13 @@ where
         append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
         // Raise connection-level receive window from 64 KiB to 4 MiB in the same flight (0 extra RTT).
         let conn_inc = LOCAL_CONN_WINDOW - (DEFAULT_FLOW_WINDOW as u32);
-        append_frame(&mut out_buf, FRAME_WINDOW_UPDATE, 0, 0, &conn_inc.to_be_bytes());
+        append_frame(
+            &mut out_buf,
+            FRAME_WINDOW_UPDATE,
+            0,
+            0,
+            &conn_inc.to_be_bytes(),
+        );
         conn.preface_sent = true;
     }
 
@@ -601,7 +603,13 @@ where
 
     // 4. Receive frames from buffered zero-copy `conn.read_buf` until active stream ends cleanly.
     loop {
-        ensure_buffered(stream, &mut conn.read_buf, 9, &mut throttle, &mut set_timeout)?;
+        ensure_buffered(
+            stream,
+            &mut conn.read_buf,
+            9,
+            &mut throttle,
+            &mut set_timeout,
+        )?;
         let fh = parse_frame_header(&conn.read_buf.filled()[..9]);
         // Enforce advertised SETTINGS_MAX_FRAME_SIZE per RFC 9113 §4.2.
         if fh.length > LOCAL_MAX_FRAME_SIZE {
@@ -804,7 +812,9 @@ where
                 }
                 if fh.length != 4 {
                     conn.read_buf.consume(frame_total);
-                    return Err(PostieError::Http2Protocol("invalid RST_STREAM length".into()));
+                    return Err(PostieError::Http2Protocol(
+                        "invalid RST_STREAM length".into(),
+                    ));
                 }
                 if fh.stream_id == stream_id {
                     let err_code = u32::from_be_bytes([

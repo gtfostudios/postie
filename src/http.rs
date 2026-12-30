@@ -177,7 +177,11 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
 
     // 2. Scan header lines with SIMD `\r` + `:` anchors, pre-sized for typical 16-24 headers.
     let mut headers = Vec::with_capacity(24);
-    let mut pos = if line_end + 1 < len { line_end + 2 } else { len };
+    let mut pos = if line_end + 1 < len {
+        line_end + 2
+    } else {
+        len
+    };
     while pos < len {
         let mut end = postie_hw::scan_byte(bytes, b'\r', pos);
         while end < len && !(end + 1 < len && bytes[end + 1] == b'\n') {
@@ -200,14 +204,10 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
             }
             let mut val_start = colon + 1;
             let mut val_end = line_bytes.len();
-            while val_start < val_end
-                && matches!(line_bytes[val_start], b' ' | b'\t')
-            {
+            while val_start < val_end && matches!(line_bytes[val_start], b' ' | b'\t') {
                 val_start += 1;
             }
-            while val_end > val_start
-                && matches!(line_bytes[val_end - 1], b' ' | b'\t')
-            {
+            while val_end > val_start && matches!(line_bytes[val_end - 1], b' ' | b'\t') {
                 val_end -= 1;
             }
             headers.push(Header {

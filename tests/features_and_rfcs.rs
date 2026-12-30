@@ -1168,8 +1168,10 @@ fn proxy_authenticate_digest_forwarding_and_connect_tunnel() {
         let conn = ServerConnection::new(tls_cfg).unwrap();
         let mut tls = StreamOwned::new(conn, tcp);
         let _ = read_http_request(&mut tls);
-        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npx-tun-ok")
-            .unwrap();
+        tls.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npx-tun-ok",
+        )
+        .unwrap();
         let _ = tls.flush();
     });
 

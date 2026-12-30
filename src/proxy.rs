@@ -607,9 +607,7 @@ fn parse_proxy_host_port(hostport: &str, default_port: u16) -> Result<(String, u
                 .filter(|&n| n > 0)
                 .ok_or_else(|| PostieError::InvalidUrl(format!("invalid proxy port: {p}")))?
         } else {
-            return Err(PostieError::InvalidUrl(
-                "invalid proxy IPv6 syntax".into(),
-            ));
+            return Err(PostieError::InvalidUrl("invalid proxy IPv6 syntax".into()));
         };
         Ok((host.to_string(), port))
     } else if let Some((h, p)) = hostport.rsplit_once(':') {

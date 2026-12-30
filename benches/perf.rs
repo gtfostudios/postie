@@ -123,7 +123,8 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
         let _ = sock.set_nodelay(true);
         // Read 24-byte preface
         let mut preface = [0u8; 24];
-        sock.read_exact(&mut preface).expect("read H2 client preface");
+        sock.read_exact(&mut preface)
+            .expect("read H2 client preface");
 
         // Read client SETTINGS + HEADERS
         let mut peer_stream_win: i64 = 65_535;
@@ -131,13 +132,15 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
         let mut got_headers = false;
         while !got_headers {
             let mut hdr = [0u8; 9];
-            sock.read_exact(&mut hdr).expect("read H2 client frame header");
+            sock.read_exact(&mut hdr)
+                .expect("read H2 client frame header");
             let len = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
             let ftype = hdr[3];
             let sid = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
             let mut payload = vec![0u8; len];
             if len > 0 {
-                sock.read_exact(&mut payload).expect("read H2 client frame payload");
+                sock.read_exact(&mut payload)
+                    .expect("read H2 client frame payload");
             }
             if ftype == 0x4 && hdr[4] & 0x1 == 0 {
                 for entry in payload.as_chunks::<6>().0 {
@@ -154,12 +157,8 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
                 ];
                 sock.write_all(&resp).expect("write server H2 SETTINGS");
             } else if ftype == 0x8 {
-                let inc = u32::from_be_bytes([
-                    payload[0] & 0x7f,
-                    payload[1],
-                    payload[2],
-                    payload[3],
-                ]);
+                let inc =
+                    u32::from_be_bytes([payload[0] & 0x7f, payload[1], payload[2], payload[3]]);
                 if sid == 0 {
                     peer_conn_win += i64::from(inc);
                 } else {
@@ -179,13 +178,15 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
         while sent < total_bytes {
             while peer_conn_win <= 0 || peer_stream_win <= 0 {
                 let mut h = [0u8; 9];
-                sock.read_exact(&mut h).expect("read H2 WINDOW_UPDATE header");
+                sock.read_exact(&mut h)
+                    .expect("read H2 WINDOW_UPDATE header");
                 let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | (h[2] as usize);
                 let ftype = h[3];
                 let sid = u32::from_be_bytes([h[5] & 0x7f, h[6], h[7], h[8]]);
                 let mut p = vec![0u8; len];
                 if len > 0 {
-                    sock.read_exact(&mut p).expect("read H2 WINDOW_UPDATE payload");
+                    sock.read_exact(&mut p)
+                        .expect("read H2 WINDOW_UPDATE payload");
                 }
                 if ftype == 0x8 && len == 4 {
                     let inc = u32::from_be_bytes([p[0] & 0x7f, p[1], p[2], p[3]]);
@@ -206,7 +207,8 @@ fn bench_h2_loopback(total_bytes: usize, with_deadline: bool) {
             frame_hdr[4] = flags;
             frame_hdr[5..9].copy_from_slice(&1u32.to_be_bytes());
             sock.write_all(&frame_hdr).expect("write H2 DATA header");
-            sock.write_all(&chunk[..take]).expect("write H2 DATA payload");
+            sock.write_all(&chunk[..take])
+                .expect("write H2 DATA payload");
             sent += take;
             peer_conn_win -= take as i64;
             peer_stream_win -= take as i64;
@@ -272,36 +274,75 @@ fn main() {
     // 1. HTTP/1.1 header scanning & parsing
     let hdr_2k = build_sample_http1_headers(2 * 1024);
     let hdr_16k = build_sample_http1_headers(16 * 1024);
-    bench_throughput("http1_find_header_end (2 KiB)", hdr_2k.len(), 20_000, || {
-        black_box(find_header_end(black_box(&hdr_2k)));
-    });
-    bench_throughput("http1_find_header_end (16 KiB)", hdr_16k.len(), 5_000, || {
-        black_box(find_header_end(black_box(&hdr_16k)));
-    });
-    bench_throughput("http1_parse_response_head (2 KiB)", hdr_2k.len(), 5_000, || {
-        black_box(parse_response_head(black_box(&hdr_2k)).expect("parse sample HTTP/1.1 head"));
-    });
+    bench_throughput(
+        "http1_find_header_end (2 KiB)",
+        hdr_2k.len(),
+        20_000,
+        || {
+            black_box(find_header_end(black_box(&hdr_2k)));
+        },
+    );
+    bench_throughput(
+        "http1_find_header_end (16 KiB)",
+        hdr_16k.len(),
+        5_000,
+        || {
+            black_box(find_header_end(black_box(&hdr_16k)));
+        },
+    );
+    bench_throughput(
+        "http1_parse_response_head (2 KiB)",
+        hdr_2k.len(),
+        5_000,
+        || {
+            black_box(parse_response_head(black_box(&hdr_2k)).expect("parse sample HTTP/1.1 head"));
+        },
+    );
 
     // 2. Chunked decoding (small chunks vs 16 KiB chunks)
     let chunked_small = build_chunked_stream(128, 128 * 1024);
     let chunked_large = build_chunked_stream(16 * 1024, 4 * 1024 * 1024);
-    bench_throughput("chunked_decode (128B x 128 KiB)", chunked_small.len(), 200, || {
-        let mut dec = ChunkDecoder::new();
-        let mut sink = std::io::sink();
-        black_box(dec.decode(black_box(&chunked_small), &mut sink).expect("decode small chunks"));
-    });
-    bench_throughput("chunked_decode (16KiB x 4 MiB)", chunked_large.len(), 40, || {
-        let mut dec = ChunkDecoder::new();
-        let mut sink = std::io::sink();
-        black_box(dec.decode(black_box(&chunked_large), &mut sink).expect("decode large chunks"));
-    });
+    bench_throughput(
+        "chunked_decode (128B x 128 KiB)",
+        chunked_small.len(),
+        200,
+        || {
+            let mut dec = ChunkDecoder::new();
+            let mut sink = std::io::sink();
+            black_box(
+                dec.decode(black_box(&chunked_small), &mut sink)
+                    .expect("decode small chunks"),
+            );
+        },
+    );
+    bench_throughput(
+        "chunked_decode (16KiB x 4 MiB)",
+        chunked_large.len(),
+        40,
+        || {
+            let mut dec = ChunkDecoder::new();
+            let mut sink = std::io::sink();
+            black_box(
+                dec.decode(black_box(&chunked_large), &mut sink)
+                    .expect("decode large chunks"),
+            );
+        },
+    );
 
     // 3. HPACK Huffman decode + request header encode
     let hpack_block = build_hpack_huffman_block();
-    bench_throughput("hpack_decode_huffman_block", hpack_block.len(), 10_000, || {
-        let mut dec = hpack::Decoder::default();
-        black_box(dec.decode_block(black_box(&hpack_block)).expect("decode HPACK block"));
-    });
+    bench_throughput(
+        "hpack_decode_huffman_block",
+        hpack_block.len(),
+        10_000,
+        || {
+            let mut dec = hpack::Decoder::default();
+            black_box(
+                dec.decode_block(black_box(&hpack_block))
+                    .expect("decode HPACK block"),
+            );
+        },
+    );
     let req_hdrs = [
         (":method", "GET"),
         (":scheme", "https"),
@@ -311,7 +352,10 @@ fn main() {
         ("accept", "application/json"),
         ("accept-encoding", "gzip, deflate, br, zstd"),
         ("cache-control", "no-cache"),
-        ("authorization", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"),
+        (
+            "authorization",
+            "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        ),
         ("x-request-id", "0194b1e0-8a7c-7000-8000-000000000001"),
     ];
     let mut enc_out = Vec::with_capacity(512);
@@ -338,9 +382,13 @@ fn main() {
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
     let mut id = 1u64;
     while json_payload.len() < 4 * 1024 * 1024 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let h1 = state;
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let h2 = state;
         let rec = format!(
             "{{\"id\":{id},\"token\":\"{h1:016x}{h2:016x}\",\"status\":\"ok\",\"score\":{},\"tags\":[\"http2\",\"rust\",\"simd\"]}},\n",
@@ -350,18 +398,25 @@ fn main() {
         id += 1;
     }
     let mut gz = GzEncoder::new(Vec::new(), Compression::default());
-    gz.write_all(&json_payload).expect("compress gzip bench payload");
+    gz.write_all(&json_payload)
+        .expect("compress gzip bench payload");
     let gz_wire = gz.finish().expect("finish gzip bench payload");
 
     let mut raw_def = DeflateEncoder::new(Vec::new(), Compression::default());
-    raw_def.write_all(&json_payload).expect("compress raw deflate bench payload");
+    raw_def
+        .write_all(&json_payload)
+        .expect("compress raw deflate bench payload");
     let raw_def_wire = raw_def.finish().expect("finish raw deflate bench payload");
 
     let mut z_enc = HttpEncoder::new(HttpEncoding::Zstd, HttpCompressionPreset::WebDynamic)
         .expect("init zstd bench encoder");
     let mut z_wire = bytes::BytesMut::new();
-    z_enc.push_chunk(&json_payload, &mut z_wire).expect("compress zstd bench payload");
-    z_enc.finish(&mut z_wire).expect("finish zstd bench payload");
+    z_enc
+        .push_chunk(&json_payload, &mut z_wire)
+        .expect("compress zstd bench payload");
+    z_enc
+        .finish(&mut z_wire)
+        .expect("finish zstd bench payload");
 
     let gz_hdr = vec!["gzip".to_string()];
     let def_hdr = vec!["deflate".to_string()];
@@ -375,15 +430,21 @@ fn main() {
         }
         dec.finish().expect("finish gzip decode");
     });
-    bench_throughput("body_decode_raw_deflate (4 MiB)", json_payload.len(), 10, || {
-        let mut sink = std::io::sink();
-        let mut dec = BodyDecoder::new(&mut sink, &def_hdr, true, None, default_decode_limits())
-            .expect("init raw deflate body decoder");
-        for ch in raw_def_wire.chunks(16 * 1024) {
-            dec.write_bytes(ch).expect("decode raw deflate chunk");
-        }
-        dec.finish().expect("finish raw deflate decode");
-    });
+    bench_throughput(
+        "body_decode_raw_deflate (4 MiB)",
+        json_payload.len(),
+        10,
+        || {
+            let mut sink = std::io::sink();
+            let mut dec =
+                BodyDecoder::new(&mut sink, &def_hdr, true, None, default_decode_limits())
+                    .expect("init raw deflate body decoder");
+            for ch in raw_def_wire.chunks(16 * 1024) {
+                dec.write_bytes(ch).expect("decode raw deflate chunk");
+            }
+            dec.finish().expect("finish raw deflate decode");
+        },
+    );
     bench_throughput("body_decode_zstd (4 MiB)", json_payload.len(), 10, || {
         let mut sink = std::io::sink();
         let mut dec = BodyDecoder::new(&mut sink, &zstd_hdr, true, None, default_decode_limits())

@@ -40,9 +40,7 @@ impl Url {
     /// [`PostieError::InvalidUrl`] for malformed URLs.
     pub fn parse(raw: &str) -> Result<Self, PostieError> {
         if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-            return Err(PostieError::InvalidUrl(
-                "empty or control character".into(),
-            ));
+            return Err(PostieError::InvalidUrl("empty or control character".into()));
         }
 
         // 1. Extract or default scheme (http or https only).
@@ -65,9 +63,7 @@ impl Url {
                         && (colon + 1 == raw.len()
                             || !raw[colon + 1..].bytes().take(1).all(|b| b.is_ascii_digit()))
                     {
-                        return Err(PostieError::UnsupportedScheme(
-                            prefix.to_ascii_lowercase(),
-                        ));
+                        return Err(PostieError::UnsupportedScheme(prefix.to_ascii_lowercase()));
                     }
                 }
                 ("http".to_string(), raw)

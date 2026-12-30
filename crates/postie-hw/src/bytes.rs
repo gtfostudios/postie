@@ -1392,8 +1392,14 @@ mod arm_impl {
             unsafe {
                 let v = vld3q_u8(sptr.add(i));
                 let idx0 = vshrq_n_u8::<2>(v.0);
-                let idx1 = vandq_u8(vorrq_u8(vshlq_n_u8::<4>(v.0), vshrq_n_u8::<4>(v.1)), mask_3f);
-                let idx2 = vandq_u8(vorrq_u8(vshlq_n_u8::<2>(v.1), vshrq_n_u8::<6>(v.2)), mask_3f);
+                let idx1 = vandq_u8(
+                    vorrq_u8(vshlq_n_u8::<4>(v.0), vshrq_n_u8::<4>(v.1)),
+                    mask_3f,
+                );
+                let idx2 = vandq_u8(
+                    vorrq_u8(vshlq_n_u8::<2>(v.1), vshrq_n_u8::<6>(v.2)),
+                    mask_3f,
+                );
                 let idx3 = vandq_u8(v.2, mask_3f);
                 let out = uint8x16x4_t(
                     vqtbl4q_u8(tbl, idx0),
@@ -1643,13 +1649,19 @@ mod tests {
     #[test]
     fn base64_decode_clean_prefix_exhaustive_bytes_and_roundtrip() {
         for triples in 0..=100 {
-            let raw: Vec<u8> = (0..triples * 3).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
+            let raw: Vec<u8> = (0..triples * 3)
+                .map(|i| ((i * 53 + 7) & 0xff) as u8)
+                .collect();
             let mut enc = vec![0u8; triples * 4];
             let n = base64_encode_bytes(&raw, &mut enc);
             assert_eq!(n, triples * 4);
             let mut dec = vec![0u8; triples * 3];
             let (si, di) = base64_decode_clean_prefix(&enc, &mut dec);
-            assert_eq!(si, enc.len(), "failed full clean decode at triples={triples}");
+            assert_eq!(
+                si,
+                enc.len(),
+                "failed full clean decode at triples={triples}"
+            );
             assert_eq!(di, raw.len());
             assert_eq!(dec, raw);
         }

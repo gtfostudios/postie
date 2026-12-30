@@ -23,7 +23,7 @@ bytes = "1"
 postie-hw = { path = "crates/postie-hw", version = "0.2.0" }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
-sqwsh = { path = "../sqwsh", default-features = false, features = ["http-codecs"] }
+sqwsh = { git = "https://github.com/gtfostudios/sqwsh.git", tag = "v0.9.6", default-features = false, features = ["http-codecs"] }
 webpki-roots = "1"
 
 [dev-dependencies]

@@ -12,12 +12,12 @@
 - Optional post-quantum TLS provider feature flag (`--no-default-features --features aws-lc-rs`, enabling `rustls/prefer-post-quantum` `X25519MLKEM768` hybrid key exchange; `ring` remains the default for minimum binary size and fastest single-shot HTTPS startup).
 - Independent internal API & terminal UX: `postie`-native error types/messages (`PostieError`), `TransferStats` field names, `POSTIE_CA_BUNDLE` / `SSL_CERT_FILE` CA override precedence, `postie`-native short `-w` aliases (`%{status}`, `%{bytes}`, `%{url}`, `%{dns_ms}`, `%{connect_ms}`, `%{tls_ms}`, `%{ttfb_ms}`, `%{total_ms}`), and original proportional `--stat` Gantt timing timeline.
 - Multi-arch Linux `.deb` / `.rpm` packaging (`packaging/nfpm.yaml`), Windows `.msi` installer (`packaging/windows/postie.wxs`), zero-admin PowerShell installer (`packaging/windows/install.ps1`), and automated release CI (`.github/workflows/release.yml`).
+- Pinned `sqwsh` dependency to public GitHub tag `v0.9.6` for standalone builds.
 
 ## Planned
 
-- Pin `sqwsh` dependency in `Cargo.toml` to a published `v0.9.6+` tag / crates.io version (replacing the local `../sqwsh` path dependency) once `sqwsh v0.9.6` is pushed publicly.
-- Publish `gtfostudios/postie` `v0.2.0` GitHub Release (triggering signed/checksummed `.deb`, `.rpm`, static `musl`, Windows `.msi`, `.zip`, and `install.ps1`) and add `.deb` packages to the public APT repository.
-- Optional Winget manifest submission once the first public Windows `.msi` GitHub Release URL is live.
+- Add signed `.deb` packages to the public APT repository (`apt.gtfostudios.com`).
+- Optional Winget manifest submission once the public Windows `.msi` GitHub Release URL is live.
 
 ## Intentionally Out of Scope
 

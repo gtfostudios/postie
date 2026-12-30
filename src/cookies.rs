@@ -66,9 +66,8 @@ impl CookieJar {
             return Ok(());
         }
 
-        let content = fs::read_to_string(arg).map_err(|e| {
-            PostieError::InputRead(format!("cannot read cookie file {arg}: {e}"))
-        })?;
+        let content = fs::read_to_string(arg)
+            .map_err(|e| PostieError::InputRead(format!("cannot read cookie file {arg}: {e}")))?;
         self.load_netscape(&content);
         Ok(())
     }
@@ -326,8 +325,9 @@ impl CookieJar {
         let mut file = fs::File::create(path).map_err(|e| {
             PostieError::OutputWrite(format!("cannot create cookie jar {path}: {e}"))
         })?;
-        file.write_all(out.as_bytes())
-            .map_err(|e| PostieError::OutputWrite(format!("cannot write cookie jar {path}: {e}")))?;
+        file.write_all(out.as_bytes()).map_err(|e| {
+            PostieError::OutputWrite(format!("cannot write cookie jar {path}: {e}"))
+        })?;
         Ok(())
     }
 

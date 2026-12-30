@@ -37,9 +37,7 @@ pub struct GenericTlsSession<S: Read + Write> {
 }
 
 #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
-compile_error!(
-    "postie requires either the `ring` (default) or `aws-lc-rs` Cargo feature for TLS"
-);
+compile_error!("postie requires either the `ring` (default) or `aws-lc-rs` Cargo feature for TLS");
 
 /// Short label identifying the compiled-in `rustls` cryptographic provider.
 #[cfg(feature = "aws-lc-rs")]
@@ -88,9 +86,8 @@ fn default_roots() -> Arc<RootCertStore> {
 /// Returns [`PostieError::TlsVerify`] if the file cannot be read or
 /// contains no valid PEM certificate blocks.
 pub fn load_pem_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, PostieError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
-        PostieError::TlsVerify(format!("cannot read CA bundle {path}: {e}"))
-    })?;
+    let raw = fs::read_to_string(path)
+        .map_err(|e| PostieError::TlsVerify(format!("cannot read CA bundle {path}: {e}")))?;
     parse_pem_certs_str(&raw, path)
 }
 
@@ -108,9 +105,8 @@ fn parse_pem_certs_str(raw: &str, path: &str) -> Result<Vec<CertificateDer<'stat
             )));
         };
         let b64 = &after_begin[..end];
-        let der = base64::decode(b64.as_bytes()).map_err(|e| {
-            PostieError::TlsVerify(format!("invalid PEM base64 in {path}: {e}"))
-        })?;
+        let der = base64::decode(b64.as_bytes())
+            .map_err(|e| PostieError::TlsVerify(format!("invalid PEM base64 in {path}: {e}")))?;
         certs.push(CertificateDer::from(der));
         rest = &after_begin[end + end_marker.len()..];
     }
@@ -314,9 +310,8 @@ pub fn connect_tls_with_config(
     config: Arc<ClientConfig>,
     deadline: Option<Instant>,
 ) -> Result<TlsSession, PostieError> {
-    let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-        PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}"))
-    })?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}")))?;
     let mut conn = ClientConnection::new(config, server_name)
         .map_err(|e| PostieError::TlsHandshake(e.to_string()))?;
 
@@ -333,9 +328,7 @@ pub fn connect_tls_with_config(
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::Timeout(
-                    "TLS handshake timed out".into(),
-                ));
+                return Err(PostieError::Timeout("TLS handshake timed out".into()));
             }
             Err(e) => {
                 if let Some(rustls_err) =
@@ -372,9 +365,8 @@ where
     S: Read + Write,
     T: FnMut(&S, Option<Duration>),
 {
-    let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-        PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}"))
-    })?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| PostieError::TlsHandshake(format!("invalid TLS server name {host}: {e}")))?;
     let mut conn = ClientConnection::new(config, server_name)
         .map_err(|e| PostieError::TlsHandshake(e.to_string()))?;
 
@@ -390,9 +382,7 @@ where
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err(PostieError::Timeout(
-                    "TLS handshake timed out".into(),
-                ));
+                return Err(PostieError::Timeout("TLS handshake timed out".into()));
             }
             Err(e) => {
                 if let Some(rustls_err) =

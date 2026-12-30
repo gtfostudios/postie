@@ -290,9 +290,7 @@ pub fn execute_with_sink<W: TransferSink, E: Write>(
             let elapsed = start.elapsed();
             if elapsed >= max_t {
                 return (
-                    Err(PostieError::Timeout(
-                        "max-time reached before retry".into(),
-                    )),
+                    Err(PostieError::Timeout("max-time reached before retry".into())),
                     stats,
                 );
             }
@@ -407,7 +405,9 @@ fn execute_once<W: TransferSink, E: Write>(
             } else if config.proxy_digest {
                 None
             } else {
-                active_proxy.as_ref().and_then(ProxyConfig::basic_auth_header)
+                active_proxy
+                    .as_ref()
+                    .and_then(ProxyConfig::basic_auth_header)
             }
         } else {
             None
@@ -485,14 +485,14 @@ fn execute_once<W: TransferSink, E: Write>(
             }
 
             // Stream `-T <path>` directly in 16 KiB chunks over HTTP/2 instead of `fs::read`.
-            let mut upload_file =
-                if let Some(ref path) = upload_stream_path {
-                    Some(File::open(path).map_err(|e| {
-                        PostieError::InputRead(format!("cannot open {path}: {e}"))
-                    })?)
-                } else {
-                    None
-                };
+            let mut upload_file = if let Some(ref path) = upload_stream_path {
+                Some(
+                    File::open(path)
+                        .map_err(|e| PostieError::InputRead(format!("cannot open {path}: {e}")))?,
+                )
+            } else {
+                None
+            };
             let h2_body = if let Some(ref mut f) = upload_file {
                 H2Body::Reader {
                     reader: f,
@@ -544,7 +544,9 @@ fn execute_once<W: TransferSink, E: Write>(
                             .collect();
 
                         raw_hdrs.clear();
-                        if config.include_headers || config.head_only || config.dump_header.is_some()
+                        if config.include_headers
+                            || config.head_only
+                            || config.dump_header.is_some()
                         {
                             let _ = write!(raw_hdrs, "HTTP/2 {}\r\n", head.status_code);
                             for (k, v) in &head.headers {
@@ -950,13 +952,8 @@ fn execute_once<W: TransferSink, E: Write>(
         }
 
         // 5a. Handle RFC 7616 Proxy-Authenticate: Digest challenge on 407 (HTTP forwarding proxy).
-        if http_proxy_forward
-            && status == 407
-            && !proxy_digest_retried
-            && !proxy_auth.is_empty()
-        {
-            if let Some((p_user, p_pass)) =
-                active_proxy.as_ref().and_then(ProxyConfig::credentials)
+        if http_proxy_forward && status == 407 && !proxy_digest_retried && !proxy_auth.is_empty() {
+            if let Some((p_user, p_pass)) = active_proxy.as_ref().and_then(ProxyConfig::credentials)
             {
                 let hdr_refs: Vec<&str> = proxy_auth.iter().map(String::as_str).collect();
                 if let Some(chal) = DigestChallenge::select_from_headers(hdr_refs) {
@@ -1326,9 +1323,8 @@ fn prepare_payload(config: &Config, initial_url: &mut Url) -> Result<PreparedPay
                     filename,
                     content_type,
                 } => {
-                    let data = fs::read(path).map_err(|e| {
-                        PostieError::InputRead(format!("cannot read {path}: {e}"))
-                    })?;
+                    let data = fs::read(path)
+                        .map_err(|e| PostieError::InputRead(format!("cannot read {path}: {e}")))?;
                     let ct = content_type
                         .as_deref()
                         .unwrap_or("application/octet-stream")
@@ -1647,7 +1643,8 @@ fn open_transport<E: Write>(
                             &generate_cnonce(),
                         );
                         drop(tcp);
-                        let (mut retry_tcp, _) = px.connect_tcp(config.connect_timeout, deadline)?;
+                        let (mut retry_tcp, _) =
+                            px.connect_tcp(config.connect_timeout, deadline)?;
                         let timeout = remaining_timeout(deadline)?;
                         let _ = retry_tcp.set_read_timeout(timeout);
                         let _ = retry_tcp.set_write_timeout(timeout);
@@ -1660,7 +1657,8 @@ fn open_transport<E: Write>(
                             crate::proxy::ConnectOutcome::Established => tcp = retry_tcp,
                             crate::proxy::ConnectOutcome::DigestChallenge(_) => {
                                 return Err(PostieError::ConnectFailed(
-                                    "proxy CONNECT Digest authentication rejected (HTTP 407)".into(),
+                                    "proxy CONNECT Digest authentication rejected (HTTP 407)"
+                                        .into(),
                                 ));
                             }
                         }
@@ -1732,7 +1730,8 @@ fn open_transport<E: Write>(
                             crate::proxy::ConnectOutcome::Established => inner = retry_inner,
                             crate::proxy::ConnectOutcome::DigestChallenge(_) => {
                                 return Err(PostieError::ConnectFailed(
-                                    "proxy CONNECT Digest authentication rejected (HTTP 407)".into(),
+                                    "proxy CONNECT Digest authentication rejected (HTTP 407)"
+                                        .into(),
                                 ));
                             }
                         }
@@ -1944,8 +1943,8 @@ fn stream_file_upload(
     path: &str,
     deadline: Option<Instant>,
 ) -> Result<(), PostieError> {
-    let mut file = File::open(path)
-        .map_err(|e| PostieError::InputRead(format!("cannot open {path}: {e}")))?;
+    let mut file =
+        File::open(path).map_err(|e| PostieError::InputRead(format!("cannot open {path}: {e}")))?;
     let mut buf = [0u8; 64 * 1024];
     let mut last_applied = None;
     loop {
