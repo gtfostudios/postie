@@ -1,101 +1,131 @@
-//! Pure-Rust RFC 4648 Base64 encoder and decoder for Basic auth and PEM parsing.
+//! RFC 4648 Base64 encoder and decoder accelerated via quarantined `postie-hw` SIMD kernels.
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/// 256-entry decode lookup table (`0xFF` = invalid / padding / whitespace).
+const DEC_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 26 {
+        lut[(b'A' as usize) + i] = i as u8;
+        lut[(b'a' as usize) + i] = (i + 26) as u8;
+        i += 1;
+    }
+    let mut d = 0usize;
+    while d < 10 {
+        lut[(b'0' as usize) + d] = (d + 52) as u8;
+        d += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut
+};
 
-/// Encodes arbitrary bytes into standard Base64 with `=` padding.
+/// Encodes arbitrary bytes into standard Base64 with `=` padding using SIMD (`AVX2`/`SSSE3`/`NEON`).
 #[must_use]
 pub fn encode(input: &[u8]) -> String {
     let out_len = input.len().div_ceil(3) * 4;
-    let mut out = String::with_capacity(out_len);
-
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        out.push(ALPHABET[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(ALPHABET[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-
-    out
+    let mut buf = vec![0u8; out_len];
+    let written = postie_hw::base64_encode_bytes(input, &mut buf);
+    buf.truncate(written);
+    String::from_utf8(buf).unwrap_or_default()
 }
 
-/// Decodes standard Base64, ignoring ASCII whitespace (`\r`, `\n`, spaces, tabs).
+/// Decodes standard Base64, ignoring ASCII whitespace (`\r`, `\n`, spaces, tabs) without
+/// copying the entire input buffer into a temporary allocation.
 ///
 /// # Errors
 /// Returns an error message on invalid characters or malformed padding.
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut clean = Vec::with_capacity(input.len());
-    for &b in input {
-        if !b.is_ascii_whitespace() {
-            clean.push(b);
-        }
-    }
-    if clean.is_empty() {
+    if input.is_empty() {
         return Ok(Vec::new());
     }
-    if clean.len() % 4 != 0 {
-        return Err("invalid base64 length".into());
-    }
+    let max_out = (input.len() / 4 + 1) * 3 + 16;
+    let mut out = vec![0u8; max_out];
+    let mut out_len = 0usize;
 
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (ci, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = (ci + 1) * 4 == clean.len();
-        let v0 = decode_val(chunk[0])?;
-        let v1 = decode_val(chunk[1])?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
+    let mut pos = 0usize;
+    let mut rem = [0u8; 4];
+    let mut rem_len = 0usize;
+    let mut saw_padding = false;
 
-        if (pad2 || pad3) && !is_last {
+    while pos < input.len() {
+        // 1. Skip ASCII whitespace directly in-place.
+        while pos < input.len() && input[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            break;
+        }
+        if saw_padding {
             return Err("unexpected base64 padding before end".into());
         }
+
+        // 2. Fast SIMD path when aligned to a 4-byte quantum (hits every 64B PEM line directly).
+        if rem_len == 0 && input.len() - pos >= 4 {
+            let (consumed, written) =
+                postie_hw::base64_decode_clean_prefix(&input[pos..], &mut out[out_len..]);
+            if consumed > 0 {
+                pos += consumed;
+                out_len += written;
+                continue;
+            }
+        }
+
+        // 3. Collect a 4-char quantum across whitespace or trailing `=` padding.
+        while pos < input.len() && rem_len < 4 {
+            let b = input[pos];
+            pos += 1;
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            rem[rem_len] = b;
+            rem_len += 1;
+        }
+        if rem_len < 4 {
+            break;
+        }
+
+        let v0 = decode_val(rem[0])?;
+        let v1 = decode_val(rem[1])?;
+        let pad2 = rem[2] == b'=';
+        let pad3 = rem[3] == b'=';
         if pad2 && !pad3 {
             return Err("malformed base64 padding".into());
         }
-
-        let v2 = if pad2 { 0 } else { decode_val(chunk[2])? };
-        let v3 = if pad3 { 0 } else { decode_val(chunk[3])? };
+        let v2 = if pad2 { 0 } else { decode_val(rem[2])? };
+        let v3 = if pad3 { 0 } else { decode_val(rem[3])? };
         let triple =
             (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
 
-        out.push((triple >> 16) as u8);
+        out[out_len] = (triple >> 16) as u8;
+        out_len += 1;
         if !pad2 {
-            out.push((triple >> 8) as u8);
+            out[out_len] = (triple >> 8) as u8;
+            out_len += 1;
         }
         if !pad3 {
-            out.push(triple as u8);
+            out[out_len] = triple as u8;
+            out_len += 1;
+        }
+        rem_len = 0;
+        if pad2 || pad3 {
+            saw_padding = true;
         }
     }
+
+    if rem_len != 0 {
+        return Err("invalid base64 length".into());
+    }
+    out.truncate(out_len);
     Ok(out)
 }
 
+#[inline]
 fn decode_val(b: u8) -> Result<u8, String> {
-    match b {
-        b'A'..=b'Z' => Ok(b - b'A'),
-        b'a'..=b'z' => Ok(b - b'a' + 26),
-        b'0'..=b'9' => Ok(b - b'0' + 52),
-        b'+' => Ok(62),
-        b'/' => Ok(63),
-        _ => Err(format!("invalid base64 byte: 0x{b:02x}")),
+    let v = DEC_LUT[b as usize];
+    if v & 0x80 != 0 {
+        Err(format!("invalid base64 byte: 0x{b:02x}"))
+    } else {
+        Ok(v)
     }
 }
 
@@ -126,6 +156,19 @@ mod tests {
         assert!(decode(b"abc").is_err());
         assert!(decode(b"ab=d").is_err());
         assert!(decode(b"a*cd").is_err());
+        assert!(decode(b"Zg==Zg==").is_err());
+    }
+
+    #[test]
+    fn decode_multiline_pem_roundtrip() {
+        let raw: Vec<u8> = (0..10_003).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+        let enc = encode(&raw);
+        let mut pem = Vec::new();
+        for line in enc.as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.extend_from_slice(b"\r\n");
+        }
+        assert_eq!(decode(&pem).unwrap(), raw);
     }
 
     #[test]

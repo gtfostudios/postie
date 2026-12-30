@@ -22,7 +22,7 @@ pub mod url;
 pub mod writeout;
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, IsTerminal, Seek, SeekFrom, Write};
 
 use crate::cli::{help_text, Config, ContinueAt, VERSION};
 use crate::error::PostieError;
@@ -72,7 +72,7 @@ impl<W: Write> OutputSink<W> {
                 if !*append_mode {
                     let _ = file.seek(SeekFrom::Start(0));
                 }
-                *writer = Some(BufWriter::new(file));
+                *writer = Some(BufWriter::with_capacity(64 * 1024, file));
             }
         }
         Ok(())
@@ -204,7 +204,14 @@ where
 {
     let stdout = io::stdout();
     let stderr = io::stderr();
-    run_with_io(args, stdout.lock(), stderr.lock())
+    if stdout.is_terminal() {
+        run_with_io(args, stdout.lock(), stderr.lock())
+    } else {
+        let mut buffered = BufWriter::with_capacity(64 * 1024, stdout.lock());
+        let code = run_with_io(args, &mut buffered, stderr.lock());
+        let _ = buffered.flush();
+        code
+    }
 }
 
 /// Runs the CLI with injected output streams for testing.
@@ -225,7 +232,8 @@ where
     if config.show_version {
         let _ = writeln!(
             stdout,
-            "postie {VERSION} (HTTP/1.1, HTTP/2, rustls/ring, sqwsh[gzip,deflate,br,zstd,dcb,dcz])"
+            "postie {VERSION} (HTTP/1.1, HTTP/2, {}, sqwsh[gzip,deflate,br,zstd,dcb,dcz])",
+            tls::CRYPTO_PROVIDER_NAME
         );
         return 0;
     }

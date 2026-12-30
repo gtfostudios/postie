@@ -15,12 +15,18 @@ Verify the install:
 
 ```bash
 postie -V
-# postie 0.1.0 (HTTP/1.1, HTTP/2, rustls/ring, zlib-rs)
+# postie 0.1.0 (HTTP/1.1, HTTP/2, rustls/ring, sqwsh[gzip,deflate,br,zstd,dcb,dcz])
+```
+
+For maximum release optimization (fat LTO), use `--profile release-dist`. To build with post-quantum hybrid TLS (`X25519MLKEM768` via `aws-lc-rs`, requires a C compiler and `cmake`; adds cold-start DRBG latency and ~1.25 to 2.0 MiB binary size):
+
+```bash
+cargo build --profile release-dist --no-default-features --features aws-lc-rs
 ```
 
 ## Static Linux Binary (`x86_64-unknown-linux-musl`)
 
-Produces a single 2.07 MiB executable with zero shared library dependencies, suitable for copying across different Linux distributions or older CPUs without AVX/AVX2:
+Produces a single 3.06 MiB executable with zero shared library dependencies, suitable for copying across different Linux distributions or older CPUs without AVX/AVX2:
 
 ```bash
 sudo apt-get install -y musl-tools

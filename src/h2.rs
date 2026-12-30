@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::buf::IoBuf;
 use crate::error::PostieError;
 use crate::hpack;
 
@@ -29,11 +30,19 @@ const SETTINGS_MAX_FRAME_SIZE: u16 = 0x5;
 const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 0x6;
 
 const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
+/// Advertised local `SETTINGS_MAX_FRAME_SIZE` (64 KiB) to cut framing overhead 4x on bulk streams.
+const LOCAL_MAX_FRAME_SIZE: usize = 64 * 1024;
+/// Reusable buffered read capacity per HTTP/2 connection (holds two full 64 KiB frames + headers).
+const H2_READ_BUF_CAPACITY: usize = 128 * 1024 + 9;
 const MAX_HEADER_BLOCK_BYTES: usize = 64 * 1024;
 const MAX_DRAIN_BYTES: u64 = 64 * 1024;
 const MAX_FLOW_WINDOW: i64 = 0x7fff_ffff;
 const DEFAULT_FLOW_WINDOW: i64 = 65_535;
-const WINDOW_UPDATE_THRESHOLD: u32 = 32_768;
+/// Local HTTP/2 receive windows (2 MiB stream / 4 MiB connection) to saturate high-BDP WAN links.
+const LOCAL_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
+const LOCAL_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+const STREAM_WINDOW_UPDATE_THRESHOLD: u32 = LOCAL_STREAM_WINDOW / 2;
+const CONN_WINDOW_UPDATE_THRESHOLD: u32 = LOCAL_CONN_WINDOW / 2;
 
 /// Decoded HTTP/2 response metadata captured across HEADERS and optional trailing HEADERS.
 #[derive(Debug, Clone)]
@@ -73,6 +82,8 @@ pub struct H2ConnState {
     unacked_conn_recv: u32,
     goaway_received: bool,
     last_stream_clean: bool,
+    /// Persistent buffered reader preserving leftover wire bytes across reused H2 streams.
+    read_buf: IoBuf,
 }
 
 impl Default for H2ConnState {
@@ -94,6 +105,7 @@ impl H2ConnState {
             unacked_conn_recv: 0,
             goaway_received: false,
             last_stream_clean: true,
+            read_buf: IoBuf::with_capacity(0),
         }
     }
 
@@ -254,26 +266,24 @@ struct FrameHeader {
     stream_id: u32,
 }
 
-fn read_frame_header<S: Read>(stream: &mut S) -> Result<FrameHeader, PostieError> {
-    let mut hdr = [0u8; 9];
-    read_exact_mapped(stream, &mut hdr)?;
+#[inline]
+fn parse_frame_header(hdr: &[u8]) -> FrameHeader {
     let length = ((hdr[0] as usize) << 16) | ((hdr[1] as usize) << 8) | (hdr[2] as usize);
     let frame_type = hdr[3];
     let flags = hdr[4];
     let stream_id = u32::from_be_bytes([hdr[5] & 0x7f, hdr[6], hdr[7], hdr[8]]);
-    Ok(FrameHeader {
+    FrameHeader {
         length,
         frame_type,
         flags,
         stream_id,
-    })
+    }
 }
 
-fn append_frame(buf: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
-    let len = payload.len();
+#[inline]
+fn encode_frame_header(frame_type: u8, flags: u8, stream_id: u32, len: usize) -> [u8; 9] {
     let sid = stream_id & 0x7fff_ffff;
-    buf.reserve(9 + len);
-    buf.extend_from_slice(&[
+    [
         ((len >> 16) & 0xff) as u8,
         ((len >> 8) & 0xff) as u8,
         (len & 0xff) as u8,
@@ -283,29 +293,73 @@ fn append_frame(buf: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, pa
         ((sid >> 16) & 0xff) as u8,
         ((sid >> 8) & 0xff) as u8,
         (sid & 0xff) as u8,
-    ]);
-    if !payload.is_empty() {
-        buf.extend_from_slice(payload);
+    ]
+}
+
+/// Throttles `setsockopt(SO_RCVTIMEO/SO_SNDTIMEO)` updates under `-m` so bulk transfers avoid
+/// thousands of redundant kernel syscalls while keeping timeout precision tight near expiry.
+struct DeadlineThrottle {
+    deadline: Option<Instant>,
+    last_applied: Option<Instant>,
+}
+
+impl DeadlineThrottle {
+    const fn new(deadline: Option<Instant>) -> Self {
+        Self {
+            deadline,
+            last_applied: None,
+        }
+    }
+
+    #[inline]
+    fn refresh<T: FnMut(Option<Duration>)>(
+        &mut self,
+        set_timeout: &mut T,
+    ) -> Result<(), PostieError> {
+        let Some(dl) = self.deadline else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let rem = dl
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
+        let should_update = match self.last_applied {
+            None => true,
+            Some(prev) => {
+                let interval = if rem <= Duration::from_secs(1) {
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(250)
+                };
+                now.saturating_duration_since(prev) >= interval
+            }
+        };
+        if should_update {
+            set_timeout(Some(rem));
+            self.last_applied = Some(now);
+        }
+        Ok(())
     }
 }
 
-fn write_frame<S: Write>(
+/// Ensures at least `needed` bytes are buffered in `read_buf` without allocating or zero-filling.
+fn ensure_buffered<S: Read, T: FnMut(Option<Duration>)>(
     stream: &mut S,
-    frame_type: u8,
-    flags: u8,
-    stream_id: u32,
-    payload: &[u8],
+    read_buf: &mut IoBuf,
+    needed: usize,
+    throttle: &mut DeadlineThrottle,
+    set_timeout: &mut T,
 ) -> Result<(), PostieError> {
-    let mut out = Vec::with_capacity(9 + payload.len());
-    append_frame(&mut out, frame_type, flags, stream_id, payload);
-    write_all_mapped(stream, &out)
-}
-
-fn read_exact_mapped<S: Read>(stream: &mut S, mut buf: &mut [u8]) -> Result<(), PostieError> {
-    while !buf.is_empty() {
-        match stream.read(buf) {
+    if read_buf.filled().len() >= needed {
+        return Ok(());
+    }
+    read_buf.ensure_contiguous_space(needed);
+    while read_buf.filled().len() < needed {
+        throttle.refresh(set_timeout)?;
+        match read_buf.read_more(stream, false) {
             Ok(0) => return Err(PostieError::GotNothing),
-            Ok(n) => buf = &mut buf[n..],
+            Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
@@ -321,6 +375,30 @@ fn read_exact_mapped<S: Read>(stream: &mut S, mut buf: &mut [u8]) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn append_frame(buf: &mut Vec<u8>, frame_type: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+    let hdr = encode_frame_header(frame_type, flags, stream_id, payload.len());
+    buf.reserve(9 + payload.len());
+    buf.extend_from_slice(&hdr);
+    if !payload.is_empty() {
+        buf.extend_from_slice(payload);
+    }
+}
+
+fn write_control_frame<S: Write>(
+    stream: &mut S,
+    frame_type: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: &[u8],
+) -> Result<(), PostieError> {
+    debug_assert!(payload.len() <= 16);
+    let mut stack = [0u8; 25];
+    let hdr = encode_frame_header(frame_type, flags, stream_id, payload.len());
+    stack[..9].copy_from_slice(&hdr);
+    stack[9..9 + payload.len()].copy_from_slice(payload);
+    write_all_mapped(stream, &stack[..9 + payload.len()])
 }
 
 fn write_all_mapped<S: Write>(stream: &mut S, mut data: &[u8]) -> Result<(), PostieError> {
@@ -440,18 +518,23 @@ where
     let mut pump = BodyPump::new(body);
     let has_body = !pump.is_empty();
 
-    // 1. Coalesce preface + initial SETTINGS (first request only) + HEADERS (+ initial DATA).
+    // 1. Coalesce preface + initial SETTINGS + connection WINDOW_UPDATE (first request only) + HEADERS (+ initial DATA).
     let mut out_buf = Vec::with_capacity(512);
     if !conn.preface_sent {
         out_buf.extend_from_slice(CLIENT_PREFACE);
-        let mut settings_payload = [0u8; 18];
+        let mut settings_payload = [0u8; 24];
         settings_payload[0..2].copy_from_slice(&SETTINGS_ENABLE_PUSH.to_be_bytes());
         settings_payload[2..6].copy_from_slice(&0u32.to_be_bytes());
         settings_payload[6..8].copy_from_slice(&SETTINGS_INITIAL_WINDOW_SIZE.to_be_bytes());
-        settings_payload[8..12].copy_from_slice(&65_535u32.to_be_bytes());
-        settings_payload[12..14].copy_from_slice(&SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes());
-        settings_payload[14..18].copy_from_slice(&(MAX_HEADER_BLOCK_BYTES as u32).to_be_bytes());
+        settings_payload[8..12].copy_from_slice(&LOCAL_STREAM_WINDOW.to_be_bytes());
+        settings_payload[12..14].copy_from_slice(&SETTINGS_MAX_FRAME_SIZE.to_be_bytes());
+        settings_payload[14..18].copy_from_slice(&(LOCAL_MAX_FRAME_SIZE as u32).to_be_bytes());
+        settings_payload[18..20].copy_from_slice(&SETTINGS_MAX_HEADER_LIST_SIZE.to_be_bytes());
+        settings_payload[20..24].copy_from_slice(&(MAX_HEADER_BLOCK_BYTES as u32).to_be_bytes());
         append_frame(&mut out_buf, FRAME_SETTINGS, 0, 0, &settings_payload);
+        // Raise connection-level receive window from 64 KiB to 4 MiB in the same flight (0 extra RTT).
+        let conn_inc = LOCAL_CONN_WINDOW - (DEFAULT_FLOW_WINDOW as u32);
+        append_frame(&mut out_buf, FRAME_WINDOW_UPDATE, 0, 0, &conn_inc.to_be_bytes());
         conn.preface_sent = true;
     }
 
@@ -499,11 +582,13 @@ where
         )?;
     }
 
-    apply_deadline(deadline, &mut set_timeout)?;
+    let mut throttle = DeadlineThrottle::new(deadline);
+    throttle.refresh(&mut set_timeout)?;
     write_all_mapped(stream, &out_buf)?;
     let _ = stream.flush();
 
-    let mut payload_buf = Vec::with_capacity(DEFAULT_MAX_FRAME_SIZE);
+    // Lazily size the persistent H2 read buffer once per connection so plain HTTP/1.1 pays 0 bytes.
+    conn.read_buf.ensure_capacity(H2_READ_BUF_CAPACITY);
     let mut header_block = Vec::new();
     let mut awaiting_continuation = false;
     let mut header_end_stream = false;
@@ -514,24 +599,30 @@ where
     let mut body_bytes = 0u64;
     let mut stream_ended = false;
 
-    // 4. Receive frames until the active stream ends cleanly with END_STREAM.
+    // 4. Receive frames from buffered zero-copy `conn.read_buf` until active stream ends cleanly.
     loop {
-        apply_deadline(deadline, &mut set_timeout)?;
-        let fh = read_frame_header(stream)?;
-        // Enforce advertised SETTINGS_MAX_FRAME_SIZE (16 KiB) per RFC 9113 §4.2.
-        if fh.length > DEFAULT_MAX_FRAME_SIZE {
+        ensure_buffered(stream, &mut conn.read_buf, 9, &mut throttle, &mut set_timeout)?;
+        let fh = parse_frame_header(&conn.read_buf.filled()[..9]);
+        // Enforce advertised SETTINGS_MAX_FRAME_SIZE per RFC 9113 §4.2.
+        if fh.length > LOCAL_MAX_FRAME_SIZE {
             return Err(PostieError::Http2Error(
-                "frame payload exceeds 16 KiB advertised SETTINGS_MAX_FRAME_SIZE".into(),
+                "frame payload exceeds advertised SETTINGS_MAX_FRAME_SIZE".into(),
             ));
         }
-        payload_buf.resize(fh.length, 0);
-        if fh.length > 0 {
-            read_exact_mapped(stream, &mut payload_buf)?;
-        }
+        let frame_total = 9 + fh.length;
+        ensure_buffered(
+            stream,
+            &mut conn.read_buf,
+            frame_total,
+            &mut throttle,
+            &mut set_timeout,
+        )?;
+        let payload_buf = &conn.read_buf.filled()[9..frame_total];
 
         if awaiting_continuation
             && !(fh.frame_type == FRAME_CONTINUATION && fh.stream_id == stream_id)
         {
+            conn.read_buf.consume(frame_total);
             return Err(PostieError::Http2Error(
                 "expected CONTINUATION frame on active stream".into(),
             ));
@@ -540,18 +631,21 @@ where
         match fh.frame_type {
             FRAME_SETTINGS => {
                 if fh.stream_id != 0 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "SETTINGS on non-zero stream".into(),
                     ));
                 }
                 if fh.flags & FLAG_ACK != 0 {
                     if fh.length != 0 {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error(
                             "SETTINGS ACK with non-zero length".into(),
                         ));
                     }
                 } else {
                     if fh.length % 6 != 0 {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error("invalid SETTINGS length".into()));
                     }
                     let mut window_grew = false;
@@ -561,6 +655,7 @@ where
                         match id {
                             SETTINGS_MAX_FRAME_SIZE => {
                                 if !(16_384..=16_777_215).contains(&val) {
+                                    conn.read_buf.consume(frame_total);
                                     return Err(PostieError::Http2Error(
                                         "invalid SETTINGS_MAX_FRAME_SIZE".into(),
                                     ));
@@ -569,6 +664,7 @@ where
                             }
                             SETTINGS_INITIAL_WINDOW_SIZE => {
                                 if val > 0x7fff_ffff {
+                                    conn.read_buf.consume(frame_total);
                                     return Err(PostieError::Http2Error(
                                         "invalid SETTINGS_INITIAL_WINDOW_SIZE".into(),
                                     ));
@@ -578,6 +674,7 @@ where
                                 conn.peer_initial_window_size = i64::from(val);
                                 let next_win = stream_send_window + delta;
                                 if next_win > MAX_FLOW_WINDOW {
+                                    conn.read_buf.consume(frame_total);
                                     return Err(PostieError::Http2Error(
                                         "stream flow-control window overflow".into(),
                                     ));
@@ -590,10 +687,12 @@ where
                             _ => {}
                         }
                     }
-                    write_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
+                    conn.read_buf.consume(frame_total);
+                    write_control_frame(stream, FRAME_SETTINGS, FLAG_ACK, 0, &[])?;
                     if window_grew && !pump.done {
                         send_pump_data(
                             stream,
+                            &mut out_buf,
                             &mut pump,
                             stream_id,
                             conn.peer_max_frame_size,
@@ -602,19 +701,26 @@ where
                         )?;
                     }
                     let _ = stream.flush();
+                    continue;
                 }
             }
             FRAME_PING => {
                 if fh.stream_id != 0 || fh.length != 8 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error("invalid PING frame".into()));
                 }
                 if fh.flags & FLAG_ACK == 0 {
-                    write_frame(stream, FRAME_PING, FLAG_ACK, 0, &payload_buf)?;
+                    let mut ping_data = [0u8; 8];
+                    ping_data.copy_from_slice(payload_buf);
+                    conn.read_buf.consume(frame_total);
+                    write_control_frame(stream, FRAME_PING, FLAG_ACK, 0, &ping_data)?;
                     let _ = stream.flush();
+                    continue;
                 }
             }
             FRAME_WINDOW_UPDATE => {
                 if fh.length != 4 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "invalid WINDOW_UPDATE length".into(),
                     ));
@@ -625,6 +731,7 @@ where
                     payload_buf[2],
                     payload_buf[3],
                 ]);
+                conn.read_buf.consume(frame_total);
                 if inc == 0 {
                     return Err(PostieError::Http2Error(
                         "zero WINDOW_UPDATE increment".into(),
@@ -650,6 +757,7 @@ where
                 if !pump.done {
                     send_pump_data(
                         stream,
+                        &mut out_buf,
                         &mut pump,
                         stream_id,
                         conn.peer_max_frame_size,
@@ -658,9 +766,11 @@ where
                     )?;
                     let _ = stream.flush();
                 }
+                continue;
             }
             FRAME_GOAWAY => {
                 if fh.stream_id != 0 || fh.length < 8 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error("invalid GOAWAY frame".into()));
                 }
                 let last_stream = u32::from_be_bytes([
@@ -675,21 +785,25 @@ where
                     payload_buf[6],
                     payload_buf[7],
                 ]);
+                conn.read_buf.consume(frame_total);
                 conn.goaway_received = true;
                 if last_stream < stream_id || err_code != 0 {
                     return Err(PostieError::Http2Error(format!(
                         "received GOAWAY last_stream={last_stream} error={err_code}"
                     )));
                 }
+                continue;
             }
             FRAME_RST_STREAM => {
                 // RFC 9113 §6.4: RST_STREAM on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "RST_STREAM on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.length != 4 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error("invalid RST_STREAM length".into()));
                 }
                 if fh.stream_id == stream_id {
@@ -699,6 +813,7 @@ where
                         payload_buf[2],
                         payload_buf[3],
                     ]);
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2StreamError(format!(
                         "stream {stream_id} reset (error code {err_code})"
                     )));
@@ -707,19 +822,22 @@ where
             FRAME_HEADERS => {
                 // RFC 9113 §6.2: HEADERS on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "HEADERS on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.stream_id == stream_id {
-                    let slice = strip_padding_and_priority(&payload_buf, fh.flags)?;
+                    let slice = strip_padding_and_priority(payload_buf, fh.flags)?;
                     if slice.len() > MAX_HEADER_BLOCK_BYTES {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error(
                             "HEADERS block exceeds 64 KiB cap".into(),
                         ));
                     }
                     header_block.clear();
                     header_block.extend_from_slice(slice);
+                    conn.read_buf.consume(frame_total);
                     header_end_stream = fh.flags & FLAG_END_STREAM != 0;
                     if fh.flags & FLAG_END_HEADERS != 0 {
                         if let Some(head) = final_head.as_mut() {
@@ -763,28 +881,33 @@ where
                     } else {
                         awaiting_continuation = true;
                     }
+                    continue;
                 }
             }
             FRAME_CONTINUATION => {
                 // RFC 9113 §6.10: CONTINUATION on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "CONTINUATION on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.stream_id == stream_id {
                     if !awaiting_continuation {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error(
                             "unsolicited CONTINUATION frame".into(),
                         ));
                     }
                     if header_block.len().saturating_add(payload_buf.len()) > MAX_HEADER_BLOCK_BYTES
                     {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error(
                             "CONTINUATION header block exceeds 64 KiB cap".into(),
                         ));
                     }
-                    header_block.extend_from_slice(&payload_buf);
+                    header_block.extend_from_slice(payload_buf);
+                    conn.read_buf.consume(frame_total);
                     if fh.flags & FLAG_END_HEADERS != 0 {
                         awaiting_continuation = false;
                         if let Some(head) = final_head.as_mut() {
@@ -824,30 +947,38 @@ where
                             write_body = wants_body;
                         }
                     }
+                    continue;
                 }
             }
             FRAME_DATA => {
                 // RFC 9113 §6.1: DATA on stream 0 is a connection PROTOCOL_ERROR.
                 if fh.stream_id == 0 {
+                    conn.read_buf.consume(frame_total);
                     return Err(PostieError::Http2Error(
                         "DATA on stream 0 (PROTOCOL_ERROR)".into(),
                     ));
                 }
                 if fh.stream_id == stream_id {
                     if final_head.is_none() {
+                        conn.read_buf.consume(frame_total);
                         return Err(PostieError::Http2Error(
                             "DATA received before HEADERS".into(),
                         ));
                     }
-                    let data_slice = strip_padding(&payload_buf, fh.flags)?;
+                    let data_slice = strip_padding(payload_buf, fh.flags)?;
+                    let mut hit_drain_cap = false;
                     if draining_skip {
                         drained_bytes += data_slice.len() as u64;
                         if drained_bytes > MAX_DRAIN_BYTES {
-                            break;
+                            hit_drain_cap = true;
                         }
                     } else if write_body && !data_slice.is_empty() {
                         let _ = on_event(H2Event::Body(data_slice))?;
                         body_bytes += data_slice.len() as u64;
+                    }
+                    conn.read_buf.consume(frame_total);
+                    if hit_drain_cap {
+                        break;
                     }
 
                     // RFC 9113 §6.9: flow control counts full frame payload length including padding.
@@ -860,37 +991,38 @@ where
                         break;
                     }
 
-                    let mut wu_buf = Vec::with_capacity(26);
-                    if conn.unacked_conn_recv >= WINDOW_UPDATE_THRESHOLD {
-                        append_frame(
-                            &mut wu_buf,
-                            FRAME_WINDOW_UPDATE,
-                            0,
-                            0,
-                            &conn.unacked_conn_recv.to_be_bytes(),
-                        );
-                        conn.unacked_conn_recv = 0;
-                    }
-                    if unacked_stream_recv >= WINDOW_UPDATE_THRESHOLD {
-                        append_frame(
-                            &mut wu_buf,
-                            FRAME_WINDOW_UPDATE,
-                            0,
-                            stream_id,
-                            &unacked_stream_recv.to_be_bytes(),
-                        );
-                        unacked_stream_recv = 0;
-                    }
-                    if !wu_buf.is_empty() {
-                        let _ = write_all_mapped(stream, &wu_buf);
+                    if conn.unacked_conn_recv >= CONN_WINDOW_UPDATE_THRESHOLD
+                        || unacked_stream_recv >= STREAM_WINDOW_UPDATE_THRESHOLD
+                    {
+                        let mut wu_buf = [0u8; 26];
+                        let mut wu_len = 0usize;
+                        if conn.unacked_conn_recv >= CONN_WINDOW_UPDATE_THRESHOLD {
+                            let hdr = encode_frame_header(FRAME_WINDOW_UPDATE, 0, 0, 4);
+                            wu_buf[wu_len..wu_len + 9].copy_from_slice(&hdr);
+                            wu_buf[wu_len + 9..wu_len + 13]
+                                .copy_from_slice(&conn.unacked_conn_recv.to_be_bytes());
+                            wu_len += 13;
+                            conn.unacked_conn_recv = 0;
+                        }
+                        if unacked_stream_recv >= STREAM_WINDOW_UPDATE_THRESHOLD {
+                            let hdr = encode_frame_header(FRAME_WINDOW_UPDATE, 0, stream_id, 4);
+                            wu_buf[wu_len..wu_len + 9].copy_from_slice(&hdr);
+                            wu_buf[wu_len + 9..wu_len + 13]
+                                .copy_from_slice(&unacked_stream_recv.to_be_bytes());
+                            wu_len += 13;
+                            unacked_stream_recv = 0;
+                        }
+                        let _ = write_all_mapped(stream, &wu_buf[..wu_len]);
                         let _ = stream.flush();
                     }
+                    continue;
                 }
             }
             _ => {
                 // Ignore unknown frame types per RFC 9113 §4.1.
             }
         }
+        conn.read_buf.consume(frame_total);
     }
 
     let head = final_head.ok_or(PostieError::GotNothing)?;
@@ -898,38 +1030,25 @@ where
     Ok((head, body_bytes))
 }
 
-fn apply_deadline<T: FnMut(Option<Duration>)>(
-    deadline: Option<Instant>,
-    set_timeout: &mut T,
-) -> Result<(), PostieError> {
-    if let Some(dl) = deadline {
-        let rem = dl
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| PostieError::OperationTimedOut("deadline exceeded".into()))?;
-        set_timeout(Some(rem));
-    }
-    Ok(())
-}
-
 fn send_pump_data<S: Write>(
     stream: &mut S,
+    out_buf: &mut Vec<u8>,
     pump: &mut BodyPump<'_>,
     stream_id: u32,
     max_frame_size: usize,
     conn_window: &mut i64,
     stream_window: &mut i64,
 ) -> Result<(), PostieError> {
-    let mut out_buf = Vec::new();
+    out_buf.clear();
     pump.append_available(
-        &mut out_buf,
+        out_buf,
         stream_id,
         max_frame_size,
         conn_window,
         stream_window,
     )?;
     if !out_buf.is_empty() {
-        write_all_mapped(stream, &out_buf)?;
+        write_all_mapped(stream, out_buf)?;
     }
     Ok(())
 }
@@ -982,10 +1101,8 @@ fn decode_trailer_block(
                 "pseudo-header {name} forbidden in trailing HEADERS (PROTOCOL_ERROR)"
             )));
         }
-        if name
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_uppercase())
-            || val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        if postie_hw::has_http_invalid_bytes(name.as_bytes(), true)
+            || postie_hw::has_http_invalid_bytes(val.as_bytes(), false)
         {
             return Err(PostieError::Http2Error(
                 "invalid control char or uppercase byte in HTTP/2 trailer".into(),
@@ -1017,10 +1134,8 @@ where
             .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header name".into()))?;
         let val = String::from_utf8(v)
             .map_err(|_| PostieError::Http2Error("non-UTF-8 HPACK header value".into()))?;
-        if name
-            .bytes()
-            .any(|b| matches!(b, b'\r' | b'\n' | b'\0') || b.is_ascii_uppercase())
-            || val.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+        if postie_hw::has_http_invalid_bytes(name.as_bytes(), true)
+            || postie_hw::has_http_invalid_bytes(val.as_bytes(), false)
         {
             return Err(PostieError::Http2Error(
                 "invalid control char or uppercase byte in HTTP/2 header".into(),

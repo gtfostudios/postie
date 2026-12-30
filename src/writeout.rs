@@ -168,9 +168,10 @@ pub fn format_write_out_streams(
                 }
             }
         } else {
-            let ch = fmt[i..].chars().next().unwrap_or('\0');
-            dst.push(ch);
-            i += ch.len_utf8();
+            let next = postie_hw::scan_any2(bytes, b'%', b'\\', i);
+            let span_end = if next == i { i + 1 } else { next };
+            dst.push_str(&fmt[i..span_end]);
+            i = span_end;
         }
     }
 

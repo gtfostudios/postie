@@ -2,7 +2,7 @@
 
 use std::io::{self, Read};
 
-pub const DEFAULT_IO_BUF_CAPACITY: usize = 16 * 1024;
+pub const DEFAULT_IO_BUF_CAPACITY: usize = 32 * 1024;
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 /// Reusable byte buffer exposing borrowed `&[u8]` slices to parsers and writers.
@@ -20,6 +20,30 @@ impl IoBuf {
             buf: vec![0u8; capacity],
             pos: 0,
             len: 0,
+        }
+    }
+
+    /// Ensures the backing buffer has at least `min_capacity` bytes allocated.
+    pub fn ensure_capacity(&mut self, min_capacity: usize) {
+        if self.buf.len() < min_capacity {
+            self.buf.resize(min_capacity, 0);
+        }
+    }
+
+    /// Returns the total backing buffer capacity in bytes.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Ensures at least `needed` total bytes can be held contiguously starting at `self.pos`,
+    /// compacting unread bytes to offset 0 when tail space is insufficient.
+    pub fn ensure_contiguous_space(&mut self, needed: usize) {
+        if self.buf.len() < needed {
+            self.compact();
+            self.buf.resize(needed, 0);
+        } else if self.buf.len() - self.pos < needed {
+            self.compact();
         }
     }
 

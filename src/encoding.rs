@@ -4,11 +4,10 @@
 //! stacked encoding chains (decoded in reverse order), and RFC 9842 shared-dictionary `dcz`/`dcb`
 //! with decompression-bomb limits.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use bytes::BytesMut;
-use flate2::write::DeflateDecoder;
 use sqwsh::http::{
     available_dictionary_header, decode_dcb, decode_dcz, HttpDecodeLimits, HttpDecoder,
     HttpEncoding, MAX_OFFLINE_SHARED_DICT_BYTES,
@@ -102,78 +101,12 @@ impl LayerKind {
     }
 }
 
-/// Bounded `Write` sink used for raw RFC 1951 DEFLATE fallback.
-struct RawBoundedSink {
-    buf: Vec<u8>,
-    total_in: u64,
-    total_out: u64,
-    limits: HttpDecodeLimits,
-}
-
-impl RawBoundedSink {
-    fn new(limits: HttpDecodeLimits) -> Self {
-        Self {
-            buf: Vec::with_capacity(8 * 1024),
-            total_in: 0,
-            total_out: 0,
-            limits,
-        }
-    }
-
-    fn record_input(&mut self, len: usize) {
-        self.total_in = self.total_in.saturating_add(len as u64);
-    }
-
-    fn drain_into(&mut self, out: &mut BytesMut) {
-        if !self.buf.is_empty() {
-            out.extend_from_slice(&self.buf);
-            self.buf.clear();
-        }
-    }
-}
-
-impl Write for RawBoundedSink {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let next_out = self.total_out.saturating_add(data.len() as u64);
-        if next_out > self.limits.max_output_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "HTTP decompression aborted: output {next_out} exceeds limit {} bytes",
-                    self.limits.max_output_bytes
-                ),
-            ));
-        }
-        if next_out >= self.limits.ratio_grace_bytes {
-            let denom = self.total_in.max(1) as f64;
-            let ratio = (next_out as f64) / denom;
-            if ratio > self.limits.max_ratio {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "HTTP decompression bomb aborted: ratio {ratio:.1}x exceeds limit {:.1}x",
-                        self.limits.max_ratio
-                    ),
-                ));
-            }
-        }
-        self.total_out = next_out;
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 enum DeflateState {
     Undecided {
         probe: Vec<u8>,
         limits: HttpDecodeLimits,
     },
-    Zlib(HttpDecoder),
-    Raw(Option<DeflateDecoder<RawBoundedSink>>),
+    Ready(Box<HttpDecoder>),
 }
 
 impl DeflateState {
@@ -202,35 +135,22 @@ impl DeflateState {
                     let mut zlib = HttpDecoder::new(HttpEncoding::Deflate, lim)
                         .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
                     if zlib.push_chunk(&buffered, out).is_ok() {
-                        *self = Self::Zlib(zlib);
+                        *self = Self::Ready(Box::new(zlib));
                         return Ok(());
                     }
                     // Fall back to raw RFC 1951 DEFLATE when a non-zlib stream matches header modulo 31.
                     out.clear();
                 }
-                let mut raw = DeflateDecoder::new(RawBoundedSink::new(lim));
-                raw.get_mut().record_input(buffered.len());
-                raw.write_all(&buffered)
+                let mut raw = HttpDecoder::new_raw_deflate(lim)
                     .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
-                raw.get_mut().drain_into(out);
-                *self = Self::Raw(Some(raw));
+                raw.push_chunk(&buffered, out)
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
+                *self = Self::Ready(Box::new(raw));
                 Ok(())
             }
-            Self::Zlib(dec) => dec
+            Self::Ready(dec) => dec
                 .push_chunk(input, out)
                 .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
-            Self::Raw(opt) => {
-                let Some(raw) = opt.as_mut() else {
-                    return Err(PostieError::ContentEncodingError(
-                        "raw deflate decoder already finalized".into(),
-                    ));
-                };
-                raw.get_mut().record_input(input.len());
-                raw.write_all(input)
-                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
-                raw.get_mut().drain_into(out);
-                Ok(())
-            }
         }
     }
 
@@ -241,35 +161,22 @@ impl DeflateState {
                     return Ok(());
                 }
                 let buffered = std::mem::take(probe);
-                let lim = *limits;
-                let mut raw = DeflateDecoder::new(RawBoundedSink::new(lim));
-                raw.get_mut().record_input(buffered.len());
-                raw.write_all(&buffered)
+                let mut raw = HttpDecoder::new_raw_deflate(*limits)
                     .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
-                let mut sink = raw
-                    .finish()
+                raw.push_chunk(&buffered, out)
                     .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
-                sink.drain_into(out);
-                Ok(())
+                raw.finish(out)
+                    .map_err(|e| PostieError::ContentEncodingError(e.to_string()))
             }
-            Self::Zlib(dec) => dec
+            Self::Ready(dec) => dec
                 .finish(out)
                 .map_err(|e| PostieError::ContentEncodingError(e.to_string())),
-            Self::Raw(opt) => {
-                if let Some(raw) = opt.take() {
-                    let mut sink = raw
-                        .finish()
-                        .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?;
-                    sink.drain_into(out);
-                }
-                Ok(())
-            }
         }
     }
 }
 
 enum Stage {
-    Sqwsh(HttpDecoder),
+    Sqwsh(Box<HttpDecoder>),
     Deflate(DeflateState),
     SharedDict {
         is_dcz: bool,
@@ -386,22 +293,22 @@ impl<'a, W: Write> BodyDecoder<'a, W> {
         let max_out_usize = usize::try_from(limits.max_output_bytes).unwrap_or(usize::MAX);
         for layer in layers.into_iter().rev() {
             let stage = match layer {
-                LayerKind::Gzip => Stage::Sqwsh(
+                LayerKind::Gzip => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Gzip, limits)
                         .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
-                ),
+                )),
                 LayerKind::Deflate => Stage::Deflate(DeflateState::Undecided {
                     probe: Vec::new(),
                     limits,
                 }),
-                LayerKind::Brotli => Stage::Sqwsh(
+                LayerKind::Brotli => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Brotli, limits)
                         .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
-                ),
-                LayerKind::Zstd => Stage::Sqwsh(
+                )),
+                LayerKind::Zstd => Stage::Sqwsh(Box::new(
                     HttpDecoder::new(HttpEncoding::Zstd, limits)
                         .map_err(|e| PostieError::ContentEncodingError(e.to_string()))?,
-                ),
+                )),
                 LayerKind::Dcz => {
                     let dict = dictionary.ok_or_else(|| {
                         PostieError::ContentEncodingError(

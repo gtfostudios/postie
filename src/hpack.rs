@@ -89,10 +89,27 @@ const HUFFMAN_LENGTHS: [u8; 257] = [
     22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30,
 ];
 
-/// Binary trie node built canonically from [`HUFFMAN_LENGTHS`].
+/// Binary trie node used strictly during one-time 4-bit nibble DFA construction.
+/// Children `< 256` are internal states; children `>= 256` encode leaf symbols (`child - 256`).
 struct HuffNode {
     children: [u16; 2],
-    sym: Option<u16>,
+}
+
+/// 4-bit nibble DFA transition entry (packed 3 bytes -> 16 KiB total L1d-resident table).
+#[derive(Clone, Copy, Default)]
+struct NibbleEntry {
+    next: u8,
+    sym: u8,
+    flags: u8,
+}
+
+const FLAG_SYM: u8 = 1;
+const FLAG_FAIL: u8 = 2;
+
+struct HuffDfa {
+    trans: [[NibbleEntry; 16]; 256],
+    /// True strictly for the 8 valid trailing-padding states (0..=7 consecutive `1`-bits from root).
+    accept: [bool; 256],
 }
 
 /// Derives the canonical RFC 7541 Huffman codes `(code, bit_len)` from bit lengths.
@@ -111,35 +128,75 @@ fn build_canonical_codes() -> [(u32, u8); 257] {
     codes
 }
 
-fn build_huffman_trie() -> Vec<HuffNode> {
+fn build_huffman_dfa() -> Box<HuffDfa> {
     let codes = build_canonical_codes();
-    let mut nodes = vec![HuffNode {
-        children: [0, 0],
-        sym: None,
-    }];
+    let mut nodes = Vec::with_capacity(256);
+    nodes.push(HuffNode { children: [0, 0] });
+
+    // 1. Build complete 257-leaf binary trie (strictly 256 internal states: 0..=255).
     for (sym, &(code, len)) in codes.iter().enumerate() {
         let mut cur = 0usize;
-        for bit_idx in (0..len).rev() {
+        for bit_idx in (1..len).rev() {
             let bit = ((code >> bit_idx) & 1) as usize;
             let next = nodes[cur].children[bit];
             if next == 0 {
                 let id = nodes.len() as u16;
-                nodes.push(HuffNode {
-                    children: [0, 0],
-                    sym: None,
-                });
+                nodes.push(HuffNode { children: [0, 0] });
                 nodes[cur].children[bit] = id;
                 cur = id as usize;
             } else {
                 cur = next as usize;
             }
         }
-        nodes[cur].sym = Some(sym as u16);
+        let last_bit = (code & 1) as usize;
+        nodes[cur].children[last_bit] = 256 + sym as u16;
     }
-    nodes
+    debug_assert_eq!(nodes.len(), 256);
+
+    // 2. Compile 256 x 16 nibble transition table (min code len is 5 bits => <= 1 sym per nibble).
+    let mut dfa = Box::new(HuffDfa {
+        trans: [[NibbleEntry::default(); 16]; 256],
+        accept: [false; 256],
+    });
+    for (state, row) in dfa.trans.iter_mut().enumerate() {
+        for (nibble, slot) in row.iter_mut().enumerate() {
+            let mut cur = state;
+            let mut sym = 0u8;
+            let mut flags = 0u8;
+            for shift in (0..4).rev() {
+                let bit = (nibble >> shift) & 1;
+                let child = nodes[cur].children[bit];
+                if child >= 256 {
+                    let s = child - 256;
+                    if s == 256 {
+                        flags = FLAG_FAIL;
+                        break;
+                    }
+                    sym = s as u8;
+                    flags |= FLAG_SYM;
+                    cur = 0;
+                } else {
+                    cur = child as usize;
+                }
+            }
+            *slot = NibbleEntry {
+                next: cur as u8,
+                sym,
+                flags,
+            };
+        }
+    }
+
+    // 3. Mark valid end-of-string padding states (0..=7 consecutive `1`-bits from root).
+    let mut cur = 0usize;
+    for _ in 0..=7 {
+        dfa.accept[cur] = true;
+        cur = nodes[cur].children[1] as usize;
+    }
+    dfa
 }
 
-static HUFF_TRIE: std::sync::OnceLock<Vec<HuffNode>> = std::sync::OnceLock::new();
+static HUFF_DFA: std::sync::OnceLock<Box<HuffDfa>> = std::sync::OnceLock::new();
 
 /// Encodes an integer with an `n`-bit prefix (`1..=8`) per RFC 7541 §5.1.
 pub fn encode_int(out: &mut Vec<u8>, mut value: u64, prefix_bits: u8, prefix_mask: u8) {
@@ -195,44 +252,36 @@ pub fn decode_int(data: &[u8], prefix_bits: u8) -> Result<(u64, usize), PostieEr
     }
 }
 
-/// Decodes an RFC 7541 Appendix B Huffman-encoded byte slice.
+/// Decodes an RFC 7541 Appendix B Huffman-encoded byte slice via a 4-bit nibble DFA.
 ///
 /// # Errors
 /// Returns [`PostieError::Http2Error`] on EOS symbol inside data or invalid padding (>7 bits or non-1s).
 pub fn huffman_decode(data: &[u8]) -> Result<Vec<u8>, PostieError> {
-    let trie = HUFF_TRIE.get_or_init(build_huffman_trie);
-    let mut out = Vec::with_capacity(data.len() * 2);
-    let mut cur = 0usize;
-    let mut bits_since_sym = 0usize;
-    let mut all_ones = true;
+    let dfa = HUFF_DFA.get_or_init(build_huffman_dfa);
+    let mut out = Vec::with_capacity(data.len().saturating_mul(2));
+    let mut state = 0usize;
 
     for &byte in data {
-        for shift in (0..8).rev() {
-            let bit = (byte >> shift) & 1;
-            if bit == 0 {
-                all_ones = false;
-            }
-            bits_since_sym += 1;
-            let next = trie[cur].children[bit as usize];
-            if next == 0 {
-                return Err(PostieError::Http2Error(
-                    "HPACK invalid Huffman sequence".into(),
-                ));
-            }
-            cur = next as usize;
-            if let Some(sym) = trie[cur].sym {
-                if sym == 256 {
-                    return Err(PostieError::Http2Error("HPACK EOS symbol in string".into()));
-                }
-                out.push(sym as u8);
-                cur = 0;
-                bits_since_sym = 0;
-                all_ones = true;
-            }
+        let hi = dfa.trans[state][(byte >> 4) as usize];
+        if hi.flags & FLAG_FAIL != 0 {
+            return Err(PostieError::Http2Error("HPACK EOS symbol in string".into()));
         }
+        if hi.flags & FLAG_SYM != 0 {
+            out.push(hi.sym);
+        }
+        state = hi.next as usize;
+
+        let lo = dfa.trans[state][(byte & 0x0f) as usize];
+        if lo.flags & FLAG_FAIL != 0 {
+            return Err(PostieError::Http2Error("HPACK EOS symbol in string".into()));
+        }
+        if lo.flags & FLAG_SYM != 0 {
+            out.push(lo.sym);
+        }
+        state = lo.next as usize;
     }
 
-    if bits_since_sym > 7 || (bits_since_sym > 0 && !all_ones) {
+    if !dfa.accept[state] {
         return Err(PostieError::Http2Error(
             "HPACK invalid Huffman padding".into(),
         ));
@@ -320,6 +369,23 @@ impl Decoder {
         })
     }
 
+    /// Looks up strictly the header name without cloning the value (avoids wasted alloc on literals).
+    fn lookup_name(&self, index: usize) -> Result<Vec<u8>, PostieError> {
+        if index == 0 {
+            return Err(PostieError::Http2Error("HPACK index 0 is invalid".into()));
+        }
+        if index <= STATIC_TABLE.len() {
+            return Ok(STATIC_TABLE[index - 1].0.to_vec());
+        }
+        let dyn_idx = index - STATIC_TABLE.len() - 1;
+        self.dynamic
+            .get(dyn_idx)
+            .map(|(k, _)| k.clone())
+            .ok_or_else(|| {
+                PostieError::Http2Error(format!("HPACK dynamic index {index} out of range"))
+            })
+    }
+
     fn insert(&mut self, name: Vec<u8>, value: Vec<u8>) {
         let entry_size = name.len() + value.len() + 32;
         if entry_size > self.max_size {
@@ -351,7 +417,7 @@ impl Decoder {
         const MAX_DECODED_HEADER_BYTES: usize = 64 * 1024;
         let mut pos = 0usize;
         let mut decoded_bytes = 0usize;
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity(16);
         let mut saw_non_size_update = false;
 
         while pos < block.len() {
@@ -376,7 +442,7 @@ impl Decoder {
                 } else {
                     let idx = usize::try_from(idx)
                         .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
-                    self.lookup(idx)?.0
+                    self.lookup_name(idx)?
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
                 pos += vn;
@@ -413,7 +479,7 @@ impl Decoder {
                 } else {
                     let idx = usize::try_from(idx)
                         .map_err(|_| PostieError::Http2Error("HPACK index overflow".into()))?;
-                    self.lookup(idx)?.0
+                    self.lookup_name(idx)?
                 };
                 let (val, vn) = decode_string(&block[pos..])?;
                 pos += vn;
@@ -437,35 +503,192 @@ impl Decoder {
     }
 }
 
-/// Encodes request headers into an HPACK block using static table hits and
-/// never-indexed (`0x10`) literals for `authorization` and `cookie`.
+/// O(1) length-bucketed static table lookup returning `(exact_index, name_index)` (1-indexed).
+#[inline]
+fn lookup_static_table(nb: &[u8], vb: &[u8]) -> (Option<u64>, Option<u64>) {
+    match nb.len() {
+        3 => match nb {
+            b"age" => (None, Some(21)),
+            b"via" => (None, Some(60)),
+            _ => (None, None),
+        },
+        4 => match nb {
+            b"date" => (None, Some(33)),
+            b"etag" => (None, Some(34)),
+            b"from" => (None, Some(37)),
+            b"host" => (None, Some(38)),
+            b"link" => (None, Some(45)),
+            b"vary" => (None, Some(59)),
+            _ => (None, None),
+        },
+        5 => match nb {
+            b":path" => match vb {
+                b"/" => (Some(4), Some(4)),
+                b"/index.html" => (Some(5), Some(4)),
+                _ => (None, Some(4)),
+            },
+            b"allow" => (None, Some(22)),
+            b"range" => (None, Some(50)),
+            _ => (None, None),
+        },
+        6 => match nb {
+            b"accept" => (None, Some(19)),
+            b"cookie" => (None, Some(32)),
+            b"expect" => (None, Some(35)),
+            b"server" => (None, Some(54)),
+            _ => (None, None),
+        },
+        7 => match nb {
+            b":method" => match vb {
+                b"GET" => (Some(2), Some(2)),
+                b"POST" => (Some(3), Some(2)),
+                _ => (None, Some(2)),
+            },
+            b":scheme" => match vb {
+                b"http" => (Some(6), Some(6)),
+                b"https" => (Some(7), Some(6)),
+                _ => (None, Some(6)),
+            },
+            b":status" => match vb {
+                b"200" => (Some(8), Some(8)),
+                b"204" => (Some(9), Some(8)),
+                b"206" => (Some(10), Some(8)),
+                b"304" => (Some(11), Some(8)),
+                b"400" => (Some(12), Some(8)),
+                b"404" => (Some(13), Some(8)),
+                b"500" => (Some(14), Some(8)),
+                _ => (None, Some(8)),
+            },
+            b"expires" => (None, Some(36)),
+            b"referer" => (None, Some(51)),
+            b"refresh" => (None, Some(52)),
+            _ => (None, None),
+        },
+        8 => match nb {
+            b"if-match" => (None, Some(39)),
+            b"if-range" => (None, Some(42)),
+            b"location" => (None, Some(46)),
+            _ => (None, None),
+        },
+        10 => match nb {
+            b":authority" => (None, Some(1)),
+            b"set-cookie" => (None, Some(55)),
+            b"user-agent" => (None, Some(58)),
+            _ => (None, None),
+        },
+        11 => match nb {
+            b"retry-after" => (None, Some(53)),
+            _ => (None, None),
+        },
+        12 => match nb {
+            b"content-type" => (None, Some(31)),
+            b"max-forwards" => (None, Some(47)),
+            _ => (None, None),
+        },
+        13 => match nb {
+            b"accept-ranges" => (None, Some(18)),
+            b"authorization" => (None, Some(23)),
+            b"cache-control" => (None, Some(24)),
+            b"content-range" => (None, Some(30)),
+            b"if-none-match" => (None, Some(41)),
+            b"last-modified" => (None, Some(44)),
+            _ => (None, None),
+        },
+        14 => match nb {
+            b"accept-charset" => (None, Some(15)),
+            b"content-length" => (None, Some(28)),
+            _ => (None, None),
+        },
+        15 => match nb {
+            b"accept-encoding" => {
+                if vb == b"gzip, deflate" {
+                    (Some(16), Some(16))
+                } else {
+                    (None, Some(16))
+                }
+            }
+            b"accept-language" => (None, Some(17)),
+            _ => (None, None),
+        },
+        16 => match nb {
+            b"content-encoding" => (None, Some(26)),
+            b"content-language" => (None, Some(27)),
+            b"content-location" => (None, Some(29)),
+            b"www-authenticate" => (None, Some(61)),
+            _ => (None, None),
+        },
+        17 => match nb {
+            b"if-modified-since" => (None, Some(40)),
+            b"transfer-encoding" => (None, Some(57)),
+            _ => (None, None),
+        },
+        18 => match nb {
+            b"proxy-authenticate" => (None, Some(48)),
+            _ => (None, None),
+        },
+        19 => match nb {
+            b"content-disposition" => (None, Some(25)),
+            b"if-unmodified-since" => (None, Some(43)),
+            b"proxy-authorization" => (None, Some(49)),
+            _ => (None, None),
+        },
+        25 => match nb {
+            b"strict-transport-security" => (None, Some(56)),
+            _ => (None, None),
+        },
+        27 => match nb {
+            b"access-control-allow-origin" => (None, Some(20)),
+            _ => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+/// Encodes request headers into an HPACK block using O(1) static table hits, zero-alloc stack
+/// lowercasing, and never-indexed (`0x10`) literals for `authorization` and `cookie`.
 pub fn encode_request_headers(out: &mut Vec<u8>, headers: &[(&str, &str)]) {
     out.clear();
+    let mut stack_buf = [0u8; 64];
+    let mut heap_buf = Vec::new();
+
     for &(name, value) in headers {
-        let low = name.to_ascii_lowercase();
-        let nb = low.as_bytes();
+        let raw_nb = name.as_bytes();
+        // Fast path: already lowercase (typical in `build_h2_headers`) -> 0 copies, 0 allocs.
+        let nb: &[u8] = if !raw_nb.iter().any(u8::is_ascii_uppercase) {
+            raw_nb
+        } else if raw_nb.len() <= stack_buf.len() {
+            stack_buf[..raw_nb.len()].copy_from_slice(raw_nb);
+            postie_hw::ascii_to_lowercase_in_place(&mut stack_buf[..raw_nb.len()]);
+            &stack_buf[..raw_nb.len()]
+        } else {
+            heap_buf.clear();
+            heap_buf.extend_from_slice(raw_nb);
+            postie_hw::ascii_to_lowercase_in_place(&mut heap_buf);
+            &heap_buf
+        };
         let vb = value.as_bytes();
 
         // Skip HTTP/1.1 connection-specific headers prohibited by RFC 9113 §8.2.2.
         if matches!(
-            low.as_str(),
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
+            nb,
+            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
         ) {
             continue;
         }
 
-        let sensitive = matches!(low.as_str(), "authorization" | "cookie");
+        let sensitive = matches!(nb, b"authorization" | b"cookie");
+        let (exact_idx, name_idx) = lookup_static_table(nb, vb);
 
         if !sensitive {
-            if let Some(pos) = STATIC_TABLE.iter().position(|&(k, v)| k == nb && v == vb) {
-                encode_int(out, (pos + 1) as u64, 7, 0x80);
+            if let Some(idx) = exact_idx {
+                encode_int(out, idx, 7, 0x80);
                 continue;
             }
         }
 
         let prefix_mask = if sensitive { 0x10 } else { 0x00 };
-        if let Some(pos) = STATIC_TABLE.iter().position(|&(k, _)| k == nb) {
-            encode_int(out, (pos + 1) as u64, 4, prefix_mask);
+        if let Some(idx) = name_idx {
+            encode_int(out, idx, 4, prefix_mask);
         } else {
             out.push(prefix_mask);
             encode_string_raw(out, nb);

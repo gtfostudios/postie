@@ -4,31 +4,62 @@ All numbers below were measured directly on real hardware with `/usr/bin/time -f
 
 ## Binary Footprint Across Targets
 
-Built with `rustc 1.101.0 (4fe83d837 2026-12-22)` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`):
+Built with `rustc 1.101.0 (4fe83d837 2026-12-22)` using `--profile release-dist` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`), including `sqwsh` (`gzip`, `deflate`, `br`, `zstd`, `dcb`, `dcz`), `rustls`, Mozilla roots, and runtime-dispatched SIMD (`postie-hw`):
 
-| Target Triple | Bytes | Size | Linking |
+| Target Triple / TLS Provider | Bytes | Size | Linking |
 | :--- | ---: | ---: | :--- |
-| `aarch64-unknown-linux-gnu` | 1,774,504 | 1.69 MiB | 4 dynamic libs (`libc`, `libgcc_s`, `ld-linux`, `vdso`) |
-| `x86_64-pc-windows-gnu` (`postie.exe`) | 1,937,920 | 1.85 MiB | Windows system DLLs only (no MinGW runtime DLLs) |
-| `x86_64-unknown-linux-gnu` | 2,053,112 | 1.96 MiB | Standard glibc dynamic libs |
-| `x86_64-unknown-linux-musl` | 2,167,696 | 2.07 MiB | Statically linked (0 external `.so` deps) |
+| `aarch64-unknown-linux-gnu` (`ring`, default) | 2,561,120 | 2.44 MiB | 4 dynamic libs (`libc`, `libgcc_s`, `ld-linux`, `vdso`) |
+| `x86_64-unknown-linux-gnu` (`ring`, default) | 3,077,016 | 2.93 MiB | Standard glibc dynamic libs |
+| `x86_64-unknown-linux-musl` (`ring`, default) | 3,212,296 | 3.06 MiB | Statically linked (0 external `.so` deps) |
+| `aarch64-unknown-linux-gnu` (`aws-lc-rs+pq`) | 3,871,840 | 3.69 MiB | Optional post-quantum `X25519MLKEM768` build |
+| `x86_64-unknown-linux-gnu` (`aws-lc-rs+pq`) | 5,197,704 | 4.96 MiB | Optional post-quantum `X25519MLKEM768` build |
 | System `/usr/bin/curl` (`aarch64`) | 330,288 | 322.5 KiB | 33 shared libs (OpenSSL, nghttp2, brotli, zstd, SSH2, LDAP, RTMP, Kerberos) |
 
 ## Multi-Architecture Fleet Matrix
 
-Local loopback benchmarks return an 18-byte `200 OK` body (1 warmup + 7 runs median on Linux). Local HTTPS uses an ephemeral EC P-256 CA and a `CA:FALSE` leaf certificate.
+Local loopback benchmarks return an 18-byte `200 OK` body (1 warmup + 7 runs median on Linux). Local HTTPS uses an ephemeral EC P-256 CA and a `CA:FALSE` leaf certificate. WAN HTTP/2 measures 5 median cold runs against `https://example.com/`.
 
-| Hardware / OS | Target | HTTP GET (`postie` vs `curl`) | HTTPS GET (`postie` vs `curl`) | Parity / Tests |
-| :--- | :--- | :--- | :--- | :--- |
-| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` | 3.78 ms, 2.57 MiB vs 15.76 ms, 12.10 MiB | 7.66 ms, 3.06 MiB vs 15.79 ms, 14.23 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
-| Intel Celeron J4105 1.50 GHz, SSE4.2/AES/SHA-NI, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-musl` | 1.74 ms, 1.02 MiB vs 11.54 ms, 10.36 MiB | 5.85 ms, 2.02 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` (`musl` and `gnu`), zero `SIGILL` |
-| Intel Celeron J4105 1.50 GHz, no AVX/AVX2 (Ubuntu 26.10) | `x86_64-gnu` | 2.85 ms, 2.79 MiB vs 11.54 ms, 10.36 MiB | 6.92 ms, 3.84 MiB vs 19.23 ms, 13.25 MiB | 25/25 `diff_vs_curl.py` |
-| Intel Core i7-6700HQ (Ubuntu 26.04.1) | `x86_64-musl` | 0.98 ms, 0.91 MiB vs 7.49 ms, 12.74 MiB | 3.17 ms, 1.96 MiB vs 11.57 ms, 14.85 MiB | 25/25 `diff_vs_curl.py` |
-| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-musl` | 0.38 ms, 0.79 MiB vs 2.56 ms, 10.83 MiB | 2.41 ms, 1.82 MiB vs 4.16 ms, 12.68 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
-| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` | 0.64 ms, 2.40 MiB vs 2.56 ms, 10.83 MiB | 2.60 ms, 3.33 MiB vs 4.16 ms, 12.68 MiB | 49/49 Rust, 25/25 `diff_vs_curl.py` |
-| Intel Core i9-14900K (Windows 11 build 26300) | `x86_64-windows-gnu` | `postie -V` avg 11.15 ms vs `curl.exe` 11.01 ms | WAN `example.com`: 58.71 ms vs `curl.exe` 64.98 ms | 28/28 unit tests, `--http2` 200 OK (41.4 ms `--stat`) |
+| Hardware / OS | Target / TLS | HTTP GET (`postie` vs `curl`) | HTTPS GET (`postie` vs `curl`) | WAN H2 (`postie` vs `curl`) | Parity / Tests |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` (`ring`) | 3.87 ms, 2.64 MiB vs 11.84 ms, 11.80 MiB | 7.63 ms, 3.39 MiB vs 16.66 ms, 15.26 MiB | 58.1 ms, 5.89 MiB vs 60.4 ms, 17.79 MiB | 25/25 `diff_vs_curl.py`, zero `SIGILL` |
+| 4-core ARM Cortex-A76 (Ubuntu 26.04.1, kernel 7.0.0) | `aarch64-gnu` (`aws-lc-rs+pq`) | 3.63 ms, 2.88 MiB vs 11.84 ms, 11.80 MiB | 65.90 ms, 4.75 MiB vs 16.66 ms, 15.26 MiB | 109.7 ms, 7.14 MiB vs 60.4 ms, 17.79 MiB | 25/25 `diff_vs_curl.py` |
+| Intel Celeron J4105 1.50 GHz, SSE4.2/SSSE3, no AVX/AVX2 (Ubuntu 26.10, kernel 7.3.0) | `x86_64-musl` (`ring`) | 4.28 ms, 1.45 MiB vs 13.05 ms, 10.45 MiB | 8.28 ms, 2.58 MiB vs 21.15 ms, 13.50 MiB | 55.3 ms, 2.70 MiB vs 147.4 ms, 27.68 MiB | 25/25 `diff_vs_curl.py`, zero `SIGILL` |
+| Intel Celeron J4105 1.50 GHz, no AVX/AVX2 (Ubuntu 26.10, kernel 7.3.0) | `x86_64-gnu` (`ring`) | 5.80 ms, 3.20 MiB vs 13.05 ms, 10.45 MiB | 10.48 ms, 4.45 MiB vs 21.15 ms, 13.50 MiB | 56.4 ms, 4.71 MiB vs 147.4 ms, 27.68 MiB | 25/25 `diff_vs_curl.py`, zero `SIGILL` |
+| Intel Celeron J4105 1.50 GHz, no AVX/AVX2 (Ubuntu 26.10, kernel 7.3.0) | `x86_64-gnu` (`aws-lc-rs+pq`) | 5.35 ms, 3.81 MiB vs 13.05 ms, 10.45 MiB | 97.13 ms, 5.68 MiB vs 21.15 ms, 13.50 MiB | 132.1 ms, 6.00 MiB vs 147.4 ms, 27.68 MiB | 25/25 `diff_vs_curl.py`, zero `SIGILL` |
+| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-musl` (`ring`) | 0.96 ms, 1.38 MiB vs 3.19 ms, 12.49 MiB | 1.70 ms, 2.38 MiB vs 5.00 ms, 14.75 MiB | 49.9 ms, 2.63 MiB vs 41.1 ms, 15.63 MiB | 81/81 Rust, 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` (`ring`) | 1.25 ms, 2.89 MiB vs 3.19 ms, 12.49 MiB | 2.18 ms, 4.39 MiB vs 5.00 ms, 14.75 MiB | 49.5 ms, 4.64 MiB vs 41.1 ms, 15.63 MiB | 81/81 Rust, 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Ubuntu 24.04.5 WSL2, GLIBC 2.39) | `x86_64-gnu` (`aws-lc-rs+pq`) | 1.22 ms, 3.62 MiB vs 3.19 ms, 12.49 MiB | 19.19 ms, 5.38 MiB vs 5.00 ms, 14.75 MiB | 53.2 ms, 5.88 MiB vs 41.1 ms, 15.63 MiB | 73/73 Rust, 25/25 `diff_vs_curl.py` |
+| Intel Core i9-14900K (Windows 11 build 26300, 0.1.0 baseline) | `x86_64-windows-gnu` | `postie -V` avg 11.15 ms vs `curl.exe` 11.01 ms | WAN `example.com`: 58.71 ms vs `curl.exe` 64.98 ms | `--http2` 200 OK (41.4 ms `--stat`) | 28/28 unit tests |
 
 Note on Windows 11: the built-in `curl.exe` reports `option --http2: the installed libcurl version does not support this`, while `postie.exe` negotiates HTTP/2 over ALPN directly with zero extra DLLs.
+
+## Hardware-Accelerated Pipeline Microbenchmarks (`benches/perf.rs`)
+
+`postie-hw` uses cached `OnceLock` CPUID / NEON runtime dispatch (AVX2 -> SSSE3 -> SSE2 -> SWAR on `x86_64`; NEON on `aarch64`), keeping `#![forbid(unsafe_code)]` across the main `postie` crate and avoiding `-C target-cpu=native` so binaries run cleanly on SSE4.2-only CPUs.
+
+| Workload | Intel Core i9-14900K (AVX2) | ARM Cortex-A76 (NEON) | Intel Celeron J4105 (SSE4.2/SSSE3) |
+| :--- | ---: | ---: | ---: |
+| `http1_find_header_end (2 KiB)` | 32,287 MiB/s (0.06 us) | 6,299 MiB/s (0.31 us) | 3,871 MiB/s (0.50 us) |
+| `http1_find_header_end (16 KiB)` | 36,421 MiB/s (0.43 us) | 6,838 MiB/s (2.28 us) | 4,303 MiB/s (3.62 us) |
+| `http1_parse_response_head (2 KiB)` | 4,117 MiB/s (0.47 us) | 1,172 MiB/s (1.64 us) | 657 MiB/s (2.93 us) |
+| `chunked_decode (128B x 128 KiB)` | 18,044 MiB/s (7.25 us) | 6,304 MiB/s (20.76 us) | 3,780 MiB/s (34.62 us) |
+| `hpack_decode_huffman_block` (4-bit nibble DFA) | 218.8 MiB/s (1.08 us) | 67.6 MiB/s (3.48 us) | 7.8 MiB/s (30.36 us, musl) |
+| `hpack_encode_request_headers` | 2,410 MiB/s (0.10 us) | 869 MiB/s (0.28 us) | 327 MiB/s (0.75 us) |
+| `base64_decode_pem (220 KiB)` | 6,913 MiB/s (31.56 us) | 1,393 MiB/s (156.65 us) | 521 MiB/s (418.70 us) |
+| `body_decode_gzip (4 MiB)` | 837 MiB/s (4.78 ms) | 363 MiB/s (11.02 ms) | 264 MiB/s (15.13 ms) |
+| `body_decode_raw_deflate (4 MiB)` | 853 MiB/s (4.69 ms) | 376 MiB/s (10.64 ms) | 287 MiB/s (13.95 ms) |
+| `body_decode_zstd (4 MiB)` | 2,852 MiB/s (1.40 ms) | 379 MiB/s (10.56 ms) | 452 MiB/s (8.86 ms) |
+| `h2_loopback_16MiB (no deadline)` | 2,736 MiB/s (5.85 ms) | 337 MiB/s (47.45 ms) | 314 MiB/s (51.03 ms) |
+| `h2_loopback_16MiB (-m deadline)` | 2,448 MiB/s (6.54 ms) | 274 MiB/s (58.50 ms) | 315 MiB/s (50.78 ms) |
+
+Before vs after on Intel Core i9-14900K (scalar baseline vs SIMD + buffered HTTP/2 + 2 MiB/4 MiB flow-control windows + 4-bit HPACK nibble DFA):
+
+- `http1_find_header_end (16 KiB)`: 3,442 MiB/s -> 36,421 MiB/s (10.6x)
+- `base64_decode_pem (220 KiB)`: 662 MiB/s -> 6,913 MiB/s (10.4x)
+- `hpack_encode_request_headers`: 571 MiB/s -> 2,410 MiB/s (4.2x)
+- `http1_parse_response_head (2 KiB)`: 1,461 MiB/s -> 4,117 MiB/s (2.8x)
+- `h2_loopback_16MiB (no deadline)`: 1,583 MiB/s -> 2,736 MiB/s (1.7x; WAN BDP ceiling raised from ~1.3 MiB/s to 40+ MiB/s)
+- `hpack_decode_huffman_block`: 141 MiB/s -> 219 MiB/s (1.55x)
 
 ## ARM64 Detailed Results (Phase 0 vs `postie 0.1.0`)
 
@@ -58,18 +89,21 @@ Enabling `TCP_NODELAY` and coalescing the HTTP/2 preface, `SETTINGS`, and `HEADE
 
 ## Honest Trade-Offs
 
-- On disk, `postie` (1.69 to 2.07 MiB depending on target) is larger than `/usr/bin/curl` (322.5 KiB) because crypto, TLS, Mozilla roots, compression, and HTTP/2 are compiled in instead of loaded from 33 shared libraries.
-- Remote HTTPS cold requests remain slightly slower than `curl` (~12 to 15 ms gap on ARM64) due to `rustls` + `ring` vs OpenSSL 3.5 assembly tuning and TLS record buffering on a single connection.
+- On disk, `postie` (2.44 to 3.06 MiB for default `ring`, or 3.69 to 4.96 MiB with optional `aws-lc-rs+pq`) is larger than `/usr/bin/curl` (322.5 KiB) because crypto, TLS, Mozilla roots, brotli, zstd, zlib-rs, and HTTP/2 are compiled in instead of loaded from 33 shared libraries.
+- The opt-in `aws-lc-rs` feature adds hybrid post-quantum `X25519MLKEM768` key exchange, but `aws-lc-sys` incurs a cold-start DRBG / jitter-entropy seeding cost on single-shot HTTPS invocations (+17 ms on Core i9-14900K, +58 ms on Cortex-A76, +87 ms on Celeron J4105) and increases binary size by ~1.25 to 2.0 MiB. Keep the default `ring` feature for fast single-shot CLI latency; opt into `--no-default-features --features aws-lc-rs` only when post-quantum key exchange is required.
 - Multi-threaded bulk downloads and cross-invocation connection pools are intentionally out of scope.
 
 ## Reproducing
 
 ```bash
 # Offline differential suite against system curl
-python3 tests/diff_vs_curl.py target/release/postie
+python3 tests/diff_vs_curl.py target/release-dist/postie
+
+# Hardware microbenchmarks (HTTP/1.1, chunked, HPACK, Base64, gzip/deflate/zstd, H2 loopback)
+cargo bench --bench perf
 
 # Check static musl linking
-ldd target/x86_64-unknown-linux-musl/release/postie
+ldd target/x86_64-unknown-linux-musl/release-dist/postie
 
 # Compare local cold startup and memory
 /usr/bin/time -f '%es %MKB' postie -V

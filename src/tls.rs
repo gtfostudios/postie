@@ -36,6 +36,40 @@ pub struct GenericTlsSession<S: Read + Write> {
     pub negotiated_h2: bool,
 }
 
+#[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+compile_error!(
+    "postie requires either the `ring` (default) or `aws-lc-rs` Cargo feature for TLS"
+);
+
+/// Short label identifying the compiled-in `rustls` cryptographic provider.
+#[cfg(feature = "aws-lc-rs")]
+pub const CRYPTO_PROVIDER_NAME: &str = "rustls/aws-lc-rs+pq";
+/// Short label identifying the compiled-in `rustls` cryptographic provider.
+#[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+pub const CRYPTO_PROVIDER_NAME: &str = "rustls/ring";
+
+static CRYPTO_PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+
+/// Returns the cached `rustls` cryptographic provider for this build.
+///
+/// Prefers `aws-lc-rs` (with hybrid post-quantum `X25519MLKEM768` enabled via `rustls/prefer-post-quantum`)
+/// when compiled with `--features aws-lc-rs`, and falls back to `ring` by default for minimum binary size.
+pub fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| {
+            #[cfg(feature = "aws-lc-rs")]
+            {
+                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            }
+            #[cfg(all(not(feature = "aws-lc-rs"), feature = "ring"))]
+            {
+                #[allow(deprecated)]
+                Arc::new(rustls::crypto::ring::default_provider())
+            }
+        })
+        .clone()
+}
+
 static DEFAULT_ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
 
 fn default_roots() -> Arc<RootCertStore> {
@@ -185,8 +219,7 @@ pub fn build_client_config(
     key: Option<&str>,
     http_pref: HttpVersionPref,
 ) -> Result<Arc<ClientConfig>, PostieError> {
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = default_crypto_provider();
     let base_builder = if insecure {
         let supported = provider
             .signature_verification_algorithms

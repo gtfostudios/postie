@@ -8,10 +8,11 @@
 - Happy Eyeballs v2 (RFC 8305) IPv6/IPv4 interleaving and 250 ms staggered connection racing.
 - Proxy support (`-x`/`--proxy`, `--proxy-user`, `--noproxy`, `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`), HTTP `CONNECT` tunneling (over HTTP and HTTPS proxies), and SOCKS5/SOCKS5H (RFC 1928/1929).
 - `Retry-After` (delta-seconds & HTTP-date) with safe mid-body rewind/stdout protection, `-C -` auto-resume, RFC 6265bis cookies (`SameSite`, `__Host-`, `__Secure-`), HTTP Digest auth (`--digest`, SHA-256 & MD5), and `.netrc` (`-n` / `--netrc-file`).
+- Hardware-accelerated parsing and streaming pipeline: quarantined `postie-hw` SIMD crate (runtime-dispatched AVX2 / SSSE3 / SSE2 / NEON, `#![forbid(unsafe_code)]` preserved in `postie`), buffered HTTP/2 frame reader with 2 MiB stream / 4 MiB connection flow-control windows and throttled `-m` deadlines, 4-bit HPACK Huffman nibble DFA, and single-pass SIMD PEM Base64 decoding.
+- Optional post-quantum TLS provider feature flag (`--no-default-features --features aws-lc-rs`, enabling `rustls/prefer-post-quantum` `X25519MLKEM768` hybrid key exchange; `ring` remains the default for minimum binary size and fastest single-shot HTTPS startup).
 
 ## Planned
 
-- Optional post-quantum TLS provider feature flag (`aws-lc-rs`) for users who prefer ML-KEM hybrid key exchange over minimum binary size.
 - Prebuilt multi-arch Linux `.deb` and `.rpm` release artifacts.
 - `Proxy-Authenticate: Digest` support and `--retry-connrefused` / `--retry-all-errors` flags.
 

@@ -511,12 +511,14 @@ fn execute_once<W: TransferSink, E: Write>(
                             .collect();
 
                         raw_hdrs.clear();
-                        let status_line = format!("HTTP/2 {}\r\n", head.status_code);
-                        raw_hdrs.extend_from_slice(status_line.as_bytes());
-                        for (k, v) in &head.headers {
-                            raw_hdrs.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+                        if config.include_headers || config.head_only || config.dump_header.is_some()
+                        {
+                            let _ = write!(raw_hdrs, "HTTP/2 {}\r\n", head.status_code);
+                            for (k, v) in &head.headers {
+                                let _ = write!(raw_hdrs, "{k}: {v}\r\n");
+                            }
+                            raw_hdrs.extend_from_slice(b"\r\n");
                         }
-                        raw_hdrs.extend_from_slice(b"\r\n");
 
                         if config.verbose {
                             let _ = writeln!(stderr, "< HTTP/2 {}", head.status_code);
@@ -1517,7 +1519,7 @@ fn open_transport<E: Write>(
                     let use_h2c = false;
                     return Ok((Transport::Plain(tcp), use_h2c));
                 }
-                crate::proxy::http_connect_tunnel(
+                crate::proxy::http_connect_tunnel_tcp(
                     &mut tcp,
                     url.socket_host(),
                     url.port,
@@ -1673,21 +1675,65 @@ fn remaining_timeout(deadline: Option<Instant>) -> Result<Option<Duration>, Post
     }
 }
 
+/// Returns `Some(rem)` only when socket timeout should be refreshed (throttled to <=4/sec
+/// until the final second) while always enforcing exact deadline expiry.
+fn throttled_timeout(
+    deadline: Option<Instant>,
+    last_applied: &mut Option<Instant>,
+) -> Result<Option<Option<Duration>>, PostieError> {
+    let Some(dl) = deadline else {
+        return Ok(None);
+    };
+    let now = Instant::now();
+    if now >= dl {
+        return Err(PostieError::OperationTimedOut("deadline reached".into()));
+    }
+    let rem = dl - now;
+    let should_update = match *last_applied {
+        None => true,
+        Some(prev) => {
+            let interval = if rem <= Duration::from_secs(1) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(250)
+            };
+            now.saturating_duration_since(prev) >= interval
+        }
+    };
+    if should_update {
+        *last_applied = Some(now);
+        Ok(Some(Some(rem)))
+    } else {
+        Ok(None)
+    }
+}
+
 fn write_all_deadline(
     stream: &mut Transport,
     mut data: &[u8],
     deadline: Option<Instant>,
 ) -> Result<(), PostieError> {
+    let mut last_applied = None;
+    write_all_deadline_throttled(stream, &mut data, deadline, &mut last_applied)
+}
+
+fn write_all_deadline_throttled(
+    stream: &mut Transport,
+    data: &mut &[u8],
+    deadline: Option<Instant>,
+    last_applied: &mut Option<Instant>,
+) -> Result<(), PostieError> {
     while !data.is_empty() {
-        let timeout = remaining_timeout(deadline)?;
-        stream.set_write_timeout(timeout);
+        if let Some(timeout) = throttled_timeout(deadline, last_applied)? {
+            stream.set_write_timeout(timeout);
+        }
         match stream.write(data) {
             Ok(0) => {
                 return Err(PostieError::RecvError(
                     "connection closed during send".into(),
                 ));
             }
-            Ok(n) => data = &data[n..],
+            Ok(n) => *data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
                 if matches!(
@@ -1710,7 +1756,8 @@ fn stream_file_upload(
 ) -> Result<(), PostieError> {
     let mut file = File::open(path)
         .map_err(|e| PostieError::ReadFileError(format!("cannot open {path}: {e}")))?;
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = [0u8; 64 * 1024];
+    let mut last_applied = None;
     loop {
         let n = file
             .read(&mut buf)
@@ -1718,7 +1765,8 @@ fn stream_file_upload(
         if n == 0 {
             break;
         }
-        write_all_deadline(stream, &buf[..n], deadline)?;
+        let mut slice = &buf[..n];
+        write_all_deadline_throttled(stream, &mut slice, deadline, &mut last_applied)?;
     }
     Ok(())
 }
@@ -1727,11 +1775,13 @@ fn read_more_deadline(
     stream: &mut Transport,
     io_buf: &mut IoBuf,
     deadline: Option<Instant>,
+    last_applied: &mut Option<Instant>,
     allow_grow: bool,
 ) -> Result<usize, PostieError> {
     loop {
-        let timeout = remaining_timeout(deadline)?;
-        stream.set_read_timeout(timeout);
+        if let Some(timeout) = throttled_timeout(deadline, last_applied)? {
+            stream.set_read_timeout(timeout);
+        }
         match io_buf.read_more(stream, allow_grow) {
             Ok(n) => return Ok(n),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -1756,14 +1806,19 @@ fn read_headers(
     stats: &mut TransferStats,
 ) -> Result<usize, PostieError> {
     let mut recorded_ttfb = false;
+    let mut last_applied = None;
+    let mut scan_from = 0usize;
     loop {
-        if let Some(end) = find_header_end(io_buf.filled()) {
+        let filled = io_buf.filled();
+        if let Some(rel_end) = find_header_end(&filled[scan_from..]) {
             if !recorded_ttfb {
                 stats.time_starttransfer = start.elapsed();
             }
-            return Ok(end);
+            return Ok(scan_from + rel_end);
         }
-        let n = read_more_deadline(stream, io_buf, deadline, true)?;
+        // Preserve up to 3 trailing bytes in case `\r\n\r\n` straddles two TCP reads.
+        scan_from = filled.len().saturating_sub(3);
+        let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, true)?;
         if n > 0 && !recorded_ttfb {
             stats.time_starttransfer = start.elapsed();
             recorded_ttfb = true;
@@ -1786,6 +1841,7 @@ fn stream_chunked<W: Write>(
     deadline: Option<Instant>,
 ) -> Result<u64, PostieError> {
     let mut decoder = ChunkDecoder::new();
+    let mut last_applied = None;
     loop {
         if !io_buf.filled().is_empty() {
             let consumed = decoder.decode(io_buf.filled(), out)?;
@@ -1794,7 +1850,7 @@ fn stream_chunked<W: Write>(
                 return Ok(decoder.decoded_bytes());
             }
         }
-        let n = read_more_deadline(stream, io_buf, deadline, false)?;
+        let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, false)?;
         if n == 0 {
             if decoder.is_done() {
                 return Ok(decoder.decoded_bytes());
@@ -1835,6 +1891,7 @@ fn stream_chunked_bw<W: Write>(
     deadline: Option<Instant>,
 ) -> Result<(u64, Vec<(String, String)>), PostieError> {
     let mut decoder = ChunkDecoder::new();
+    let mut last_applied = None;
     loop {
         if !io_buf.filled().is_empty() {
             let mut adapter = BodyDecoderAdapter {
@@ -1853,7 +1910,7 @@ fn stream_chunked_bw<W: Write>(
                 Err(e) => return Err(saved_err.unwrap_or(e)),
             }
         }
-        let n = read_more_deadline(stream, io_buf, deadline, false)?;
+        let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, false)?;
         if n == 0 {
             if decoder.is_done() {
                 return Ok((decoder.decoded_bytes(), decoder.take_trailers()));
@@ -1885,6 +1942,7 @@ fn stream_fixed_bw<W: Write>(
 ) -> Result<u64, PostieError> {
     let mut remaining = expected;
     let mut written = 0u64;
+    let mut last_applied = None;
     while remaining > 0 {
         if !io_buf.filled().is_empty() {
             let avail = io_buf.filled().len() as u64;
@@ -1895,7 +1953,7 @@ fn stream_fixed_bw<W: Write>(
             written += take as u64;
             continue;
         }
-        let n = read_more_deadline(stream, io_buf, deadline, false)?;
+        let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, false)?;
         if n == 0 {
             return Err(PostieError::RecvError(
                 "premature EOF before Content-Length".into(),
@@ -1912,6 +1970,7 @@ fn stream_to_eof_bw<W: Write>(
     deadline: Option<Instant>,
 ) -> Result<u64, PostieError> {
     let mut written = 0u64;
+    let mut last_applied = None;
     loop {
         if !io_buf.filled().is_empty() {
             let len = io_buf.filled().len();
@@ -1920,7 +1979,7 @@ fn stream_to_eof_bw<W: Write>(
             io_buf.consume(len);
             continue;
         }
-        let n = read_more_deadline(stream, io_buf, deadline, false)?;
+        let n = read_more_deadline(stream, io_buf, deadline, &mut last_applied, false)?;
         if n == 0 {
             return Ok(written);
         }

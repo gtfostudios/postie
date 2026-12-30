@@ -92,65 +92,76 @@ impl ChunkDecoder {
             match self.state {
                 // 1. Parse hexadecimal chunk size and optional ';ext' until CRLF.
                 State::ReadSize {
-                    size,
-                    digits,
-                    in_ext,
-                    saw_cr,
+                    mut size,
+                    mut digits,
+                    mut in_ext,
+                    mut saw_cr,
                 } => {
-                    let b = input[idx];
-                    idx += 1;
-
-                    if saw_cr {
-                        if b != b'\n' {
-                            return Err(PostieError::RecvError("malformed chunk size CRLF".into()));
-                        }
-                        if digits == 0 {
-                            return Err(PostieError::RecvError("missing chunk size digits".into()));
-                        }
-                        self.state = if size == 0 {
-                            State::ReadTrailers {
-                                at_line_start: true,
-                                saw_cr: false,
+                    while idx < input.len() {
+                        if in_ext && !saw_cr {
+                            // Bulk-skip chunk extension parameters until CR via SIMD scan.
+                            let cr = postie_hw::scan_byte(input, b'\r', idx);
+                            if cr >= input.len() {
+                                idx = input.len();
+                                break;
                             }
+                            idx = cr + 1;
+                            saw_cr = true;
+                            continue;
+                        }
+                        let b = input[idx];
+                        idx += 1;
+
+                        if saw_cr {
+                            if b != b'\n' {
+                                return Err(PostieError::RecvError(
+                                    "malformed chunk size CRLF".into(),
+                                ));
+                            }
+                            if digits == 0 {
+                                return Err(PostieError::RecvError(
+                                    "missing chunk size digits".into(),
+                                ));
+                            }
+                            self.state = if size == 0 {
+                                State::ReadTrailers {
+                                    at_line_start: true,
+                                    saw_cr: false,
+                                }
+                            } else {
+                                State::ReadData { remaining: size }
+                            };
+                            break;
+                        } else if b == b'\r' {
+                            saw_cr = true;
+                        } else if b == b';' {
+                            if digits == 0 {
+                                return Err(PostieError::RecvError(
+                                    "missing chunk size before extension".into(),
+                                ));
+                            }
+                            in_ext = true;
+                        } else if let Some(val) = hex_value(b) {
+                            size = size
+                                .checked_mul(16)
+                                .and_then(|s| s.checked_add(u64::from(val)))
+                                .ok_or_else(|| {
+                                    PostieError::RecvError("chunk size overflow".into())
+                                })?;
+                            digits += 1;
                         } else {
-                            State::ReadData { remaining: size }
-                        };
-                    } else if b == b'\r' {
+                            return Err(PostieError::RecvError(
+                                "invalid hex digit in chunk size".into(),
+                            ));
+                        }
+                    }
+                    if matches!(self.state, State::ReadSize { .. }) {
                         self.state = State::ReadSize {
                             size,
                             digits,
                             in_ext,
-                            saw_cr: true,
+                            saw_cr,
                         };
-                    } else if in_ext {
-                        // Ignore chunk extension parameters until CR.
-                    } else if b == b';' {
-                        if digits == 0 {
-                            return Err(PostieError::RecvError(
-                                "missing chunk size before extension".into(),
-                            ));
-                        }
-                        self.state = State::ReadSize {
-                            size,
-                            digits,
-                            in_ext: true,
-                            saw_cr: false,
-                        };
-                    } else if let Some(val) = hex_value(b) {
-                        let next_size = size
-                            .checked_mul(16)
-                            .and_then(|s| s.checked_add(u64::from(val)))
-                            .ok_or_else(|| PostieError::RecvError("chunk size overflow".into()))?;
-                        self.state = State::ReadSize {
-                            size: next_size,
-                            digits: digits + 1,
-                            in_ext: false,
-                            saw_cr: false,
-                        };
-                    } else {
-                        return Err(PostieError::RecvError(
-                            "invalid hex digit in chunk size".into(),
-                        ));
                     }
                 }
                 // 2. Stream chunk payload directly from the borrowed input slice.
@@ -162,11 +173,23 @@ impl ChunkDecoder {
                     idx += take;
                     self.decoded_bytes += take as u64;
                     let left = remaining - take as u64;
-                    self.state = if left == 0 {
-                        State::ReadDataCr
+                    if left == 0 {
+                        // Fast-path trailing CRLF in one check when both bytes are present.
+                        if idx + 2 <= input.len() && input[idx] == b'\r' && input[idx + 1] == b'\n'
+                        {
+                            idx += 2;
+                            self.state = State::ReadSize {
+                                size: 0,
+                                digits: 0,
+                                in_ext: false,
+                                saw_cr: false,
+                            };
+                        } else {
+                            self.state = State::ReadDataCr;
+                        }
                     } else {
-                        State::ReadData { remaining: left }
-                    };
+                        self.state = State::ReadData { remaining: left };
+                    }
                 }
                 State::ReadDataCr => {
                     let b = input[idx];
@@ -198,49 +221,64 @@ impl ChunkDecoder {
                     at_line_start,
                     saw_cr,
                 } => {
-                    let b = input[idx];
-                    idx += 1;
-                    if saw_cr {
-                        if b != b'\n' {
-                            return Err(PostieError::RecvError("malformed chunk trailer".into()));
-                        }
-                        if at_line_start {
-                            self.state = State::Done;
-                        } else {
-                            if let Ok(line) = std::str::from_utf8(&self.trailer_line) {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    let name = k.trim();
-                                    if !name.is_empty()
-                                        && !name.bytes().any(|c| c == b' ' || c == b'\t')
-                                    {
-                                        self.trailers.push((
-                                            name.to_string(),
-                                            v.trim_matches(|c| c == ' ' || c == '\t').to_string(),
-                                        ));
-                                    }
-                                }
+                    if !saw_cr {
+                        let cr = postie_hw::scan_byte(input, b'\r', idx);
+                        let span_len = cr - idx;
+                        if span_len > 0 {
+                            self.trailer_bytes = self.trailer_bytes.saturating_add(span_len);
+                            if self.trailer_bytes > MAX_TRAILER_BYTES {
+                                return Err(PostieError::RecvError(
+                                    "chunked trailers exceed 64 KiB cap".into(),
+                                ));
                             }
-                            self.trailer_line.clear();
-                            self.state = State::ReadTrailers {
-                                at_line_start: true,
-                                saw_cr: false,
-                            };
+                            self.trailer_line.extend_from_slice(&input[idx..cr]);
+                            idx = cr;
+                            if cr < input.len() {
+                                idx += 1;
+                                self.state = State::ReadTrailers {
+                                    at_line_start: false,
+                                    saw_cr: true,
+                                };
+                            } else {
+                                self.state = State::ReadTrailers {
+                                    at_line_start: false,
+                                    saw_cr: false,
+                                };
+                            }
+                            continue;
                         }
-                    } else if b == b'\r' {
+                        // input[idx] == b'\r'
+                        idx += 1;
                         self.state = State::ReadTrailers {
                             at_line_start,
                             saw_cr: true,
                         };
+                        continue;
+                    }
+                    let b = input[idx];
+                    idx += 1;
+                    if b != b'\n' {
+                        return Err(PostieError::RecvError("malformed chunk trailer".into()));
+                    }
+                    if at_line_start {
+                        self.state = State::Done;
                     } else {
-                        self.trailer_bytes = self.trailer_bytes.saturating_add(1);
-                        if self.trailer_bytes > MAX_TRAILER_BYTES {
-                            return Err(PostieError::RecvError(
-                                "chunked trailers exceed 64 KiB cap".into(),
-                            ));
+                        if let Ok(line) = std::str::from_utf8(&self.trailer_line) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let name = k.trim();
+                                if !name.is_empty()
+                                    && !name.bytes().any(|c| c == b' ' || c == b'\t')
+                                {
+                                    self.trailers.push((
+                                        name.to_string(),
+                                        v.trim_matches(|c| c == ' ' || c == '\t').to_string(),
+                                    ));
+                                }
+                            }
                         }
-                        self.trailer_line.push(b);
+                        self.trailer_line.clear();
                         self.state = State::ReadTrailers {
-                            at_line_start: false,
+                            at_line_start: true,
                             saw_cr: false,
                         };
                     }

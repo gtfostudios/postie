@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/postie-hw"]
+
 [package]
 name = "postie"
 version = "0.1.0"
@@ -10,17 +13,27 @@ readme = "README.md"
 keywords = ["http", "http2", "curl", "cli", "networking"]
 categories = ["command-line-utilities", "network-programming"]
 
+[features]
+default = ["ring"]
+ring = ["rustls/ring"]
+aws-lc-rs = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
+
 [dependencies]
 bytes = "1"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+postie-hw = { path = "crates/postie-hw", version = "0.1.0" }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 sqwsh = { path = "../sqwsh", default-features = false, features = ["http-codecs"] }
 webpki-roots = "1"
 
 [dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
+
+[[bench]]
+name = "perf"
+harness = false
 
 [profile.release]
 opt-level = 3
@@ -28,3 +41,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release-dist]
+inherits = "release"
+lto = "fat"

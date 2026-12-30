@@ -110,8 +110,7 @@ fn make_test_tls_server(san: &str, alpn: Vec<Vec<u8>>) -> (Arc<ServerConfig>, St
     let cert_der = cert.der().clone();
     let key_der = PrivateKeyDer::try_from(key.serialize_der()).unwrap();
 
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = postie::tls::default_crypto_provider();
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -134,12 +133,22 @@ fn serve_h2_large_and_verify(stream: &mut (impl Read + Write)) {
     let mut saw_settings_ack = false;
     let mut saw_ping_ack = false;
     let mut saw_headers = false;
+    let mut peer_initial_win = 65_535usize;
     let mut req_dec = hpack::Decoder::default();
     let mut req_auth = String::new();
 
     while !(saw_settings_ack && saw_ping_ack && saw_headers) {
         let (ft, flags, sid, payload) = read_h2_frame(stream);
         match ft {
+            0x4 if flags & 0x1 == 0 => {
+                for entry in payload.as_chunks::<6>().0 {
+                    let id = u16::from_be_bytes([entry[0], entry[1]]);
+                    let val = u32::from_be_bytes([entry[2], entry[3], entry[4], entry[5]]);
+                    if id == 0x4 {
+                        peer_initial_win = val as usize;
+                    }
+                }
+            }
             0x4 if flags & 0x1 != 0 => saw_settings_ack = true,
             0x6 if flags & 0x1 != 0 => {
                 assert_eq!(payload, b"12345678");
@@ -165,11 +174,11 @@ fn serve_h2_large_and_verify(stream: &mut (impl Read + Write)) {
     write_h2_frame(stream, 0x1, 0x00, 1, &hblock[..mid]);
     write_h2_frame(stream, 0x9, 0x04, 1, &hblock[mid..]); // END_HEADERS
 
-    // Stream >100 KiB across multiple DATA frames; client must send WINDOW_UPDATE so we don't stall.
+    // Stream >100 KiB across multiple DATA frames respecting client advertised window.
     let total = 110_000usize;
     let chunk = vec![b'X'; 16_384];
     let mut sent = 0usize;
-    let mut recv_win = 65_535usize;
+    let mut recv_win = peer_initial_win;
     while sent < total {
         while recv_win < 16_384 {
             let (ft, _flags, sid, payload) = read_h2_frame(stream);

@@ -1,6 +1,6 @@
 //! Zero-copy HTTP/1.1 response header parser and request serializer.
 
-use std::fmt::Write as _;
+use std::io::Write as _;
 
 use crate::error::PostieError;
 use crate::url::Url;
@@ -102,11 +102,17 @@ impl<'a> ResponseHead<'a> {
             return true;
         }
         if let Some(conn) = self.header("Connection") {
-            let lower = conn.to_ascii_lowercase();
-            if lower.split(',').any(|t| t.trim() == "close") {
-                return true;
+            let mut saw_keep_alive = false;
+            for tok in conn.split(',') {
+                let t = tok.trim();
+                if t.eq_ignore_ascii_case("close") {
+                    return true;
+                }
+                if t.eq_ignore_ascii_case("keep-alive") {
+                    saw_keep_alive = true;
+                }
             }
-            if lower.split(',').any(|t| t.trim() == "keep-alive") {
+            if saw_keep_alive {
                 return false;
             }
         }
@@ -115,11 +121,10 @@ impl<'a> ResponseHead<'a> {
 }
 
 /// Finds the end of the HTTP header block (`\r\n\r\n`), returning the offset right after it.
+#[inline]
 #[must_use]
 pub fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|pos| pos + 4)
+    postie_hw::find_subslice(buf, b"\r\n\r\n").map(|pos| pos + 4)
 }
 
 /// Parses an HTTP/1.x status line and header block without copying header strings.
@@ -129,10 +134,15 @@ pub fn find_header_end(buf: &[u8]) -> Option<usize> {
 pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> {
     let text = std::str::from_utf8(raw)
         .map_err(|_| PostieError::RecvError("non-UTF-8 response headers".into()))?;
-    let mut lines = text.split("\r\n");
-    let status_line = lines
-        .next()
-        .ok_or_else(|| PostieError::RecvError("missing HTTP status line".into()))?;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+
+    // 1. Locate end of status line via SIMD scan for `\r`.
+    let mut line_end = postie_hw::scan_byte(bytes, b'\r', 0);
+    while line_end < len && !(line_end + 1 < len && bytes[line_end + 1] == b'\n') {
+        line_end = postie_hw::scan_byte(bytes, b'\r', line_end + 1);
+    }
+    let status_line = &text[..line_end];
 
     let mut parts = status_line.split_ascii_whitespace();
     let version_tok = parts
@@ -147,37 +157,65 @@ pub fn parse_response_head(raw: &[u8]) -> Result<ResponseHead<'_>, PostieError> 
     let code_str = parts
         .next()
         .ok_or_else(|| PostieError::RecvError("missing HTTP status code".into()))?;
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+    let cb = code_str.as_bytes();
+    if cb.len() != 3
+        || !cb[0].is_ascii_digit()
+        || !cb[1].is_ascii_digit()
+        || !cb[2].is_ascii_digit()
+    {
         return Err(PostieError::RecvError(format!(
             "invalid HTTP status code: {code_str}"
         )));
     }
-    let status_code: u16 = code_str
-        .parse()
-        .map_err(|_| PostieError::RecvError(format!("invalid HTTP status code: {code_str}")))?;
+    let status_code =
+        u16::from(cb[0] - b'0') * 100 + u16::from(cb[1] - b'0') * 10 + u16::from(cb[2] - b'0');
     if !(100..=599).contains(&status_code) {
         return Err(PostieError::RecvError(format!(
             "out-of-range HTTP status code: {status_code}"
         )));
     }
 
-    let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
+    // 2. Scan header lines with SIMD `\r` + `:` anchors, pre-sized for typical 16-24 headers.
+    let mut headers = Vec::with_capacity(24);
+    let mut pos = if line_end + 1 < len { line_end + 2 } else { len };
+    while pos < len {
+        let mut end = postie_hw::scan_byte(bytes, b'\r', pos);
+        while end < len && !(end + 1 < len && bytes[end + 1] == b'\n') {
+            end = postie_hw::scan_byte(bytes, b'\r', end + 1);
+        }
+        if end == pos {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            // RFC 9112 §5.1 forbids whitespace before ':' in field names
-            if name.is_empty() || name.bytes().any(|b| b == b' ' || b == b'\t') {
+        let line_bytes = &bytes[pos..end];
+        let colon = postie_hw::scan_byte(line_bytes, b':', 0);
+        if colon < line_bytes.len() {
+            let name_bytes = &line_bytes[..colon];
+            // RFC 9112 §5.1 forbids whitespace before ':' in field names.
+            if name_bytes.is_empty()
+                || postie_hw::scan_any2(name_bytes, b' ', b'\t', 0) < name_bytes.len()
+            {
                 return Err(PostieError::RecvError(
                     "invalid whitespace in HTTP header name".into(),
                 ));
             }
+            let mut val_start = colon + 1;
+            let mut val_end = line_bytes.len();
+            while val_start < val_end
+                && matches!(line_bytes[val_start], b' ' | b'\t')
+            {
+                val_start += 1;
+            }
+            while val_end > val_start
+                && matches!(line_bytes[val_end - 1], b' ' | b'\t')
+            {
+                val_end -= 1;
+            }
             headers.push(Header {
-                name,
-                value: value.trim_matches(|c| c == ' ' || c == '\t'),
+                name: &text[pos..pos + colon],
+                value: &text[pos + val_start..pos + val_end],
             });
         }
+        pos = if end + 1 < len { end + 2 } else { len };
     }
 
     Ok(ResponseHead {
@@ -248,7 +286,7 @@ pub fn build_request_ex(
     extras: &RequestExtras<'_>,
 ) {
     buf.clear();
-    let mut head = String::with_capacity(256);
+    buf.reserve(256 + body.map_or(0, <[u8]>::len));
 
     // 1. Request line (reject CRLF/NUL injection).
     let proto = if extras.http10 {
@@ -258,7 +296,7 @@ pub fn build_request_ex(
     };
     let clean_method = strip_crlf_nul(method);
     let target = extras.request_target.unwrap_or(&url.path_and_query);
-    let _ = write!(head, "{clean_method} {target} {proto}\r\n");
+    let _ = write!(buf, "{clean_method} {target} {proto}\r\n");
 
     // 2. Index custom header overrides/suppressions (case-insensitive).
     let mut has_host = false;
@@ -304,14 +342,14 @@ pub fn build_request_ex(
 
     // 3. Emit default headers unless overridden or suppressed.
     if !has_host {
-        let _ = write!(head, "Host: {}\r\n", url.host_header());
+        let _ = write!(buf, "Host: {}\r\n", url.host_header());
     }
     if !has_ua {
         let ua = extras
             .user_agent
             .unwrap_or(concat!("postie/", env!("CARGO_PKG_VERSION")));
         if !ua.is_empty() {
-            let _ = write!(head, "User-Agent: {}\r\n", strip_crlf_nul(ua));
+            let _ = write!(buf, "User-Agent: {}\r\n", strip_crlf_nul(ua));
         }
     }
     if !has_accept {
@@ -320,44 +358,44 @@ pub fn build_request_ex(
         } else {
             extras.accept_default
         };
-        let _ = write!(head, "Accept: {accept}\r\n");
+        let _ = write!(buf, "Accept: {accept}\r\n");
     }
     if !has_referer {
         if let Some(r) = extras.referer {
-            let _ = write!(head, "Referer: {}\r\n", strip_crlf_nul(r));
+            let _ = write!(buf, "Referer: {}\r\n", strip_crlf_nul(r));
         }
     }
     if !has_ae {
         if let Some(ae) = extras.accept_encoding {
-            let _ = write!(head, "Accept-Encoding: {ae}\r\n");
+            let _ = write!(buf, "Accept-Encoding: {ae}\r\n");
         }
     }
     if let Some(ad) = extras.available_dictionary {
-        let _ = write!(head, "Available-Dictionary: {}\r\n", strip_crlf_nul(ad));
+        let _ = write!(buf, "Available-Dictionary: {}\r\n", strip_crlf_nul(ad));
     }
     if !has_range {
         if let Some(rng) = extras.range_header {
-            let _ = write!(head, "Range: bytes={}\r\n", strip_crlf_nul(rng));
+            let _ = write!(buf, "Range: bytes={}\r\n", strip_crlf_nul(rng));
         }
     }
     // CookieJar cookies are already scoped by domain/path/Secure per RFC 6265.
     if !has_cookie {
         if let Some(cookie) = extras.cookie_header {
-            let _ = write!(head, "Cookie: {}\r\n", strip_crlf_nul(cookie));
+            let _ = write!(buf, "Cookie: {}\r\n", strip_crlf_nul(cookie));
         }
     }
     if let Some(pa) = extras.proxy_auth {
         let _ = write!(
-            head,
+            buf,
             "Proxy-Authorization: Basic {}\r\n",
             strip_crlf_nul(pa)
         );
     }
     if allow_auth && !has_auth {
         if let Some(ovr) = extras.auth_header_override {
-            let _ = write!(head, "Authorization: {}\r\n", strip_crlf_nul(ovr));
+            let _ = write!(buf, "Authorization: {}\r\n", strip_crlf_nul(ovr));
         } else if let Some(encoded) = basic_auth {
-            let _ = write!(head, "Authorization: Basic {encoded}\r\n");
+            let _ = write!(buf, "Authorization: Basic {encoded}\r\n");
         }
     }
     let body_len = extras
@@ -366,11 +404,11 @@ pub fn build_request_ex(
     if let Some(len) = body_len {
         if !has_content_type {
             if let Some(ct) = extras.content_type_default {
-                let _ = write!(head, "Content-Type: {ct}\r\n");
+                let _ = write!(buf, "Content-Type: {ct}\r\n");
             }
         }
         if !has_content_length {
-            let _ = write!(head, "Content-Length: {len}\r\n");
+            let _ = write!(buf, "Content-Length: {len}\r\n");
         }
     }
     if !has_conn {
@@ -379,12 +417,12 @@ pub fn build_request_ex(
         } else {
             "close"
         };
-        let _ = write!(head, "Connection: {conn}\r\n");
+        let _ = write!(buf, "Connection: {conn}\r\n");
     }
 
     // 4. Emit custom headers, stripping sensitive headers on cross-origin redirects and CRLF.
     for raw in custom_headers {
-        if raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        if postie_hw::has_http_invalid_bytes(raw.as_bytes(), false) {
             continue;
         }
         if let Some((name, val)) = raw.split_once(':') {
@@ -405,17 +443,16 @@ pub fn build_request_ex(
             if val.trim().is_empty() {
                 continue;
             }
-            let _ = write!(head, "{name_trim}: {}\r\n", val.trim());
+            let _ = write!(buf, "{name_trim}: {}\r\n", val.trim());
         } else if let Some(name) = raw.strip_suffix(';') {
             let name_trim = name.trim();
             if !name_trim.is_empty() {
-                let _ = write!(head, "{name_trim}:\r\n");
+                let _ = write!(buf, "{name_trim}:\r\n");
             }
         }
     }
 
-    head.push_str("\r\n");
-    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(b"\r\n");
     if let Some(payload) = body {
         buf.extend_from_slice(payload);
     }

@@ -148,8 +148,7 @@ impl TestCa {
 fn tls_session_resumption_across_redirect() {
     let ca = TestCa::new();
     let (leaf_der, _, _, leaf_key) = ca.sign_leaf("resume.test");
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = postie::tls::default_crypto_provider();
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -234,8 +233,7 @@ fn tls_mtls_client_cert_and_key() {
 
     let mut roots = RootCertStore::empty();
     roots.add(ca.ca_cert_der.clone()).unwrap();
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = postie::tls::default_crypto_provider();
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
             .build()
@@ -683,8 +681,7 @@ fn proxies_http_forward_connect_tunnel_noproxy_and_socks5() {
     // 2. HTTP CONNECT tunnel to a local TLS server.
     let ca = TestCa::new();
     let (leaf_der, _, _, leaf_key) = ca.sign_leaf("tunnel.test");
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = postie::tls::default_crypto_provider();
     let tls_cfg = Arc::new(
         ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

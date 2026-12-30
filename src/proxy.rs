@@ -2,6 +2,7 @@
 //! HTTP `CONNECT` tunneling, and RFC 1928/1929 SOCKS5 (`socks5://` and `socks5h://`).
 
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Instant;
@@ -222,14 +223,20 @@ pub fn http_connect_tunnel<S: Read + Write>(
     target_port: u16,
     proxy_auth_b64: Option<&str>,
 ) -> Result<(), PostieError> {
-    let authority = if target_host.contains(':') {
-        format!("[{target_host}]:{target_port}")
+    let mut req = String::with_capacity(128);
+    if target_host.contains(':') {
+        let _ = write!(
+            req,
+            "CONNECT [{target_host}]:{target_port} HTTP/1.1\r\nHost: [{target_host}]:{target_port}\r\n"
+        );
     } else {
-        format!("{target_host}:{target_port}")
-    };
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
+        let _ = write!(
+            req,
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+        );
+    }
     if let Some(b64) = proxy_auth_b64 {
-        req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+        let _ = write!(req, "Proxy-Authorization: Basic {b64}\r\n");
     }
     req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
 
@@ -240,7 +247,8 @@ pub fn http_connect_tunnel<S: Read + Write>(
 
     let mut resp = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
-    // Read byte-by-byte so we never over-read past `\r\n\r\n` into the server's TLS ServerHello.
+    // Generic fallback (e.g. HTTPS proxy over rustls internal buffer): read byte-by-byte so we
+    // never over-read past `\r\n\r\n` into the target's TLS ServerHello; O(1) tail check.
     loop {
         match stream.read(&mut byte) {
             Ok(0) => {
@@ -255,12 +263,104 @@ pub fn http_connect_tunnel<S: Read + Write>(
                         "proxy CONNECT response header too large".into(),
                     ));
                 }
-                if find_header_end(&resp).is_some() {
+                if resp.len() >= 4 && &resp[resp.len() - 4..] == b"\r\n\r\n" {
                     break;
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(map_tunnel_io_err("CONNECT read", e)),
+        }
+    }
+
+    let head = parse_response_head(&resp)?;
+    if !(200..=299).contains(&head.status_code) {
+        return Err(PostieError::CouldntConnect(format!(
+            "proxy CONNECT failed with HTTP {}",
+            head.status_code
+        )));
+    }
+    Ok(())
+}
+
+/// Fast `TcpStream` HTTP `CONNECT` tunnel using `MSG_PEEK` to read headers in 1–2 syscalls
+/// instead of 1 byte per `read()`, while guaranteeing zero over-read into TLS `ServerHello`.
+///
+/// # Errors
+/// Returns [`PostieError::CouldntConnect`] or [`PostieError::OperationTimedOut`].
+pub fn http_connect_tunnel_tcp(
+    stream: &mut TcpStream,
+    target_host: &str,
+    target_port: u16,
+    proxy_auth_b64: Option<&str>,
+) -> Result<(), PostieError> {
+    let mut req = String::with_capacity(128);
+    if target_host.contains(':') {
+        let _ = write!(
+            req,
+            "CONNECT [{target_host}]:{target_port} HTTP/1.1\r\nHost: [{target_host}]:{target_port}\r\n"
+        );
+    } else {
+        let _ = write!(
+            req,
+            "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+        );
+    }
+    if let Some(b64) = proxy_auth_b64 {
+        let _ = write!(req, "Proxy-Authorization: Basic {b64}\r\n");
+    }
+    req.push_str("Proxy-Connection: keep-alive\r\n\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| map_tunnel_io_err("CONNECT write", e))?;
+    let _ = stream.flush();
+
+    let mut resp = Vec::with_capacity(512);
+    let mut peek_buf = [0u8; 2048];
+    loop {
+        let peeked = match stream.peek(&mut peek_buf) {
+            Ok(0) => {
+                return Err(PostieError::CouldntConnect(
+                    "proxy closed connection during CONNECT".into(),
+                ));
+            }
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(map_tunnel_io_err("CONNECT read", e)),
+        };
+
+        let tail_keep = resp.len().min(3);
+        let mut combined = [0u8; 2048 + 3];
+        combined[..tail_keep].copy_from_slice(&resp[resp.len() - tail_keep..]);
+        combined[tail_keep..tail_keep + peeked].copy_from_slice(&peek_buf[..peeked]);
+
+        let (take, found) = match find_header_end(&combined[..tail_keep + peeked]) {
+            Some(end_in_combined) => (end_in_combined - tail_keep, true),
+            None => (peeked, false),
+        };
+        if resp.len() + take > 32 * 1024 {
+            return Err(PostieError::CouldntConnect(
+                "proxy CONNECT response header too large".into(),
+            ));
+        }
+
+        let old_len = resp.len();
+        resp.resize(old_len + take, 0);
+        let mut filled = 0usize;
+        while filled < take {
+            match stream.read(&mut resp[old_len + filled..old_len + take]) {
+                Ok(0) => {
+                    return Err(PostieError::CouldntConnect(
+                        "proxy closed connection during CONNECT".into(),
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(map_tunnel_io_err("CONNECT read", e)),
+            }
+        }
+        if found {
+            break;
         }
     }
 
