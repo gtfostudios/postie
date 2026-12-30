@@ -1240,15 +1240,14 @@ fn proxy_authenticate_digest_forwarding_and_connect_tunnel() {
 
 #[test]
 fn retry_connrefused_and_retry_all_errors() {
-    // 1. Plain --retry does NOT retry ECONNREFUSED (exits 7 immediately).
+    // 1. Plain --retry does NOT retry ECONNREFUSED (exits 7 without sleeping/retrying).
     let closed_port = {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let t0 = std::time::Instant::now();
     let o1 = postie_cmd()
         .args([
-            "-s",
+            "-v",
             "--retry",
             "2",
             "--retry-delay",
@@ -1259,8 +1258,9 @@ fn retry_connrefused_and_retry_all_errors() {
         .unwrap();
     assert_eq!(o1.status.code(), Some(7));
     assert!(
-        t0.elapsed() < Duration::from_secs(1),
-        "plain --retry should not sleep/retry on ECONNREFUSED"
+        !String::from_utf8_lossy(&o1.stderr).contains("* Retry "),
+        "plain --retry should not retry on ECONNREFUSED, stderr: {}",
+        String::from_utf8_lossy(&o1.stderr)
     );
 
     // 2. --retry-connrefused retries ECONNREFUSED until listener comes up.

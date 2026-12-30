@@ -34,11 +34,11 @@ jobs:
         with:
           targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nfpm
-      - name: Install musl-tools
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install nfpm and musl-tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_amd64.deb -o /tmp/nfpm.deb
+          sudo dpkg -i /tmp/nfpm.deb && rm -f /tmp/nfpm.deb
       - name: Build release-dist (gnu + musl)
         run: |
           cargo build --profile release-dist --target x86_64-unknown-linux-gnu
@@ -75,9 +75,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nfpm
+      - name: Install nfpm
+        run: |
+          curl -fsSL https://github.com/goreleaser/nfpm/releases/download/v2.49.2/nfpm_2.49.2_arm64.deb -o /tmp/nfpm.deb
+          sudo dpkg -i /tmp/nfpm.deb && rm -f /tmp/nfpm.deb
       - name: Build release-dist (arm64)
         run: cargo build --profile release-dist
       - name: Differential parity vs curl
